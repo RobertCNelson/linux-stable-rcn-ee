@@ -54,9 +54,11 @@ int cdns_pcie_host_wait_for_link(struct cdns_pcie *pcie,
 {
 	struct device *dev = pcie->dev;
 	int retries;
+	int max_retries = pcie->link_wait_max_retries ?:
+			  PCIE_LINK_WAIT_MAX_RETRIES;
 
 	/* Check if the link is up or not */
-	for (retries = 0; retries < PCIE_LINK_WAIT_MAX_RETRIES; retries++) {
+	for (retries = 0; retries < max_retries; retries++) {
 		if (pcie_link_up(pcie)) {
 			dev_info(dev, "Link up\n");
 			return 0;
