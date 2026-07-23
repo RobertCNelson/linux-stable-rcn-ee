@@ -51,6 +51,7 @@ enum link_status {
 #define LANE_COUNT(n)			((n) << 8)
 
 #define ACSPCIE_PAD_DISABLE_MASK	GENMASK(1, 0)
+#define J722S_LINK_WAIT_MAX_RETRIES	50
 #define GENERATION_SEL_MASK		GENMASK(1, 0)
 
 struct j721e_pcie {
@@ -78,6 +79,7 @@ struct j721e_pcie_data {
 	u32			linkdown_irq_regfield;
 	unsigned int		byte_access_allowed:1;
 	unsigned int		max_lanes;
+	unsigned int		link_wait_max_retries;
 };
 
 static inline u32 j721e_pcie_user_readl(struct j721e_pcie *pcie, u32 offset)
@@ -426,6 +428,7 @@ static const struct j721e_pcie_data j722s_pcie_rc_data = {
 	.linkdown_irq_regfield = J7200_LINK_DOWN,
 	.byte_access_allowed = true,
 	.max_lanes = 1,
+	.link_wait_max_retries = J722S_LINK_WAIT_MAX_RETRIES,
 };
 
 static const struct of_device_id of_j721e_pcie_match[] = {
@@ -536,6 +539,7 @@ static int j721e_pcie_probe(struct platform_device *pdev)
 		return 0;
 	}
 
+	cdns_pcie->link_wait_max_retries = data->link_wait_max_retries;
 	pcie->mode = mode;
 	pcie->linkdown_irq_regfield = data->linkdown_irq_regfield;
 
