@@ -265,6 +265,7 @@ struct cdns_plat_pcie_of_data {
  * @cdns_pcie_reg_offsets: Register bank offsets for different SoC
  * @max_link_speed: Maximum supported link speed
  * @debug_dir: debugfs node
+ * @link_wait_max_retries: Platform override for link-up polling retries
  */
 struct cdns_pcie {
 	void __iomem		             *reg_base;
@@ -279,6 +280,7 @@ struct cdns_pcie {
 	const  struct cdns_plat_pcie_of_data *cdns_pcie_reg_offsets;
 	int				     max_link_speed;
 	struct dentry			     *debug_dir;
+	unsigned int			     link_wait_max_retries;
 };
 
 /**
