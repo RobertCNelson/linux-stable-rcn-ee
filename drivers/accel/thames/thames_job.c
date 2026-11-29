@@ -9,7 +9,9 @@
 #include <linux/dma-fence-chain.h>
 #include <linux/iopoll.h>
 #include <linux/mailbox_client.h>
+#include <linux/math64.h>
 #include <linux/platform_device.h>
+#include <linux/time64.h>
 #include <linux/xarray.h>
 
 #include <drm/drm_drv.h>
@@ -45,6 +47,8 @@ static void thames_job_put(struct thames_job *job);
  * it fires is on a stalled core.
  */
 #define THAMES_DEVICE_TIMEOUT_MS 500
+#define THAMES_HOST_TIMEOUT_MS 2000
+static_assert(THAMES_HOST_TIMEOUT_MS > THAMES_DEVICE_TIMEOUT_MS);
 
 struct thames_submit_bos {
 	struct kref refcount;
@@ -71,6 +75,24 @@ static void thames_submit_bos_put(struct thames_submit_bos *bos)
 	if (bos)
 		kref_put(&bos->refcount, thames_submit_bos_free);
 }
+
+#define THAMES_BAN_FAULTS 3
+#define THAMES_BAN_SPAN 10
+static_assert(THAMES_BAN_SPAN <= 16);
+
+static_assert(THAMES_FAULT_KIND_KERNEL == DRM_THAMES_FAULT_KERNEL);
+static_assert(THAMES_FAULT_KIND_FIRMWARE == DRM_THAMES_FAULT_FIRMWARE);
+static_assert(THAMES_FAULT_KIND_TIMEOUT == DRM_THAMES_FAULT_TIMEOUT);
+static_assert(THAMES_FAULT_REG_IERR == DRM_THAMES_REG_IERR);
+static_assert(THAMES_FAULT_REG_IEAR == DRM_THAMES_REG_IEAR);
+static_assert(THAMES_FAULT_REG_IESR == DRM_THAMES_REG_IESR);
+static_assert(THAMES_FAULT_REG_NRP == DRM_THAMES_REG_NRP);
+static_assert(THAMES_FAULT_REG_NTSR == DRM_THAMES_REG_NTSR);
+static_assert(THAMES_FAULT_REG_SE0_FAR == DRM_THAMES_REG_SE0_FAR);
+static_assert(THAMES_FAULT_REG_SE0_FSR == DRM_THAMES_REG_SE0_FSR);
+static_assert(THAMES_FAULT_REG_SE1_FAR == DRM_THAMES_REG_SE1_FAR);
+static_assert(THAMES_FAULT_REG_SE1_FSR == DRM_THAMES_REG_SE1_FSR);
+static_assert(THAMES_FAULT_REGISTERS == DRM_THAMES_FAULT_REGISTERS);
 
 static const char *thames_fence_get_driver_name(struct dma_fence *fence)
 {
@@ -147,11 +169,96 @@ static int thames_job_hw_submit(struct thames_core *core, struct thames_sched_jo
 	return 0;
 }
 
+/*
+ * Copied once: the record is the Job's only if its seqno matches, since a later
+ * Job's slot keeps an earlier record.
+ */
+static bool thames_job_read_fault(struct thames_core *core, struct thames_sched_job *job,
+				  struct thames_fault_record *record)
+{
+	memcpy(record, &core->ipc->fault_records[job->ring_index], sizeof(*record));
+
+	if (record->seqno != job->seqno)
+		return false;
+
+	if (record->kind < DRM_THAMES_FAULT_KERNEL || record->kind > DRM_THAMES_FAULT_TIMEOUT) {
+		dev_warn_ratelimited(core->dev,
+				     "Job seqno %llu: fault record of unknown kind %u refused\n",
+				     job->seqno, record->kind);
+		return false;
+	}
+
+	return true;
+}
+
+/*
+ * The firmware faulted with its Ring empty: it writes the record at its head's
+ * slot under that slot's stale seqno and takes no doorbell after.
+ */
+static bool thames_job_read_empty_ring_fault(struct thames_core *core, struct thames_sched_job *job,
+					     struct thames_fault_record *record)
+{
+	u32 head = READ_ONCE(core->ipc->ring.head);
+
+	if (head % THAMES_RING_DEPTH != job->ring_index)
+		return false;
+
+	/* Read the fault record after the head that says it is there. */
+	rmb();
+	memcpy(record, &core->ipc->fault_records[job->ring_index], sizeof(*record));
+
+	return record->kind == DRM_THAMES_FAULT_FIRMWARE;
+}
+
+static void thames_job_set_fault(struct thames_sched_job *sched_job,
+				 const struct thames_fault_record *record)
+{
+	struct thames_job *job = sched_job->job;
+
+	guard(mutex)(&job->lock);
+
+	job->fault_kind = record->kind;
+	memcpy(job->fault_registers, record->registers, sizeof(job->fault_registers));
+	job->fault_valid = true;
+}
+
+static void thames_context_count_job(struct thames_core *core, struct thames_sched_job *job,
+				     bool faulted)
+{
+	struct thames_file_priv *priv = job->file_priv;
+	bool ban = false;
+	u16 history;
+
+	scoped_guard(spinlock, &priv->fault_lock) {
+		history = (priv->fault_history << 1) | faulted;
+		history &= GENMASK(THAMES_BAN_SPAN - 1, 0);
+		priv->fault_history = history;
+
+		if (!priv->banned && hweight16(history) >= THAMES_BAN_FAULTS) {
+			WRITE_ONCE(priv->banned, true);
+			ban = true;
+		}
+	}
+
+	if (ban)
+		dev_warn(core->dev,
+			 "Context %u banned: %u of its last %u Jobs faulted (Job seqno %llu)\n",
+			 priv->context_id, hweight16(history), THAMES_BAN_SPAN, job->seqno);
+}
+
+static bool thames_context_banned(struct thames_file_priv *priv)
+{
+	return READ_ONCE(priv->banned);
+}
+
 void thames_job_complete(struct thames_core *core)
 {
 	struct thames_sched_job *job, *tmp;
+	struct thames_fault_record record;
 	LIST_HEAD(done);
+	u32 hz = core->tdev->caps.timestamp_hz;
 	u64 completed, signalled;
+	bool faulted, firmware_fault = false;
 
 	completed = READ_ONCE(core->ipc->fence.seqno);
 	/* Read the entries after the Fence that covers them. */
@@ -174,8 +281,32 @@ void thames_job_complete(struct thames_core *core)
 		job->stamps[4] = fw->kernel_entry_stamp;
 		job->stamps[5] = fw->kernel_exit_stamp;
 
-		if (fw->fence_value == THAMES_FENCE_ERROR)
+		faulted = false;
+		if (fw->fence_value == THAMES_FENCE_ERROR) {
+			if (thames_job_read_fault(core, job, &record)) {
+				thames_job_set_fault(job, &record);
+				faulted = record.kind == DRM_THAMES_FAULT_KERNEL ||
+					  record.kind == DRM_THAMES_FAULT_TIMEOUT;
+			}
+			if (faulted && record.kind == DRM_THAMES_FAULT_TIMEOUT)
+				dev_warn_ratelimited(core->dev,
+						     "Job seqno %llu of Context %u: its Kernel ran past the device's timeout (entry to exit %llu us)\n",
+						     job->seqno, job->file_priv->context_id,
+						     mul_u64_u32_div(job->stamps[5] -
+								     job->stamps[4],
+								     USEC_PER_SEC, hz));
+			else if (faulted)
+				dev_warn_ratelimited(core->dev,
+						     "Job seqno %llu of Context %u: its Kernel faulted\n",
+						     job->seqno, job->file_priv->context_id);
+			else
+				dev_warn_ratelimited(core->dev,
+						     "Job seqno %llu: firmware could not honour the entry\n",
+						     job->seqno);
 			dma_fence_set_error(job->done_fence, -EIO);
+		}
+
+		thames_context_count_job(core, job, faulted);
 
 		list_del_init(&job->node);
 		signalled = arch_timer_read_counter();
@@ -183,6 +314,19 @@ void thames_job_complete(struct thames_core *core)
 		trace_thames_job_done(core, job, signalled);
 		thames_sched_job_put(job);
 	}
+
+	/*
+	 * The firmware's own fault moves neither the Fence nor the head: it
+	 * rings the doorbell and parks in IDLE.
+	 */
+	scoped_guard(mutex, &core->job_lock) {
+		job = list_first_entry_or_null(&core->submitted, struct thames_sched_job, node);
+		if (job && !thames_core_is_dead(core) && thames_job_read_fault(core, job, &record))
+			firmware_fault = record.kind == DRM_THAMES_FAULT_FIRMWARE;
+	}
+
+	if (firmware_fault)
+		drm_sched_fault(&core->sched);
 }
 
 static int thames_acquire_object_fences(struct drm_gem_object **bos, int bo_count,
@@ -215,6 +359,12 @@ static void thames_attach_object_fences(struct drm_gem_object **bos, int bo_coun
 /* Nothing here fails, so a submit call pushes every Job or none. */
 static void thames_job_push(struct thames_sched_job *sched_job)
 {
+	struct thames_job *job = sched_job->job;
+
+	/* Before the push, so the submission's own record cannot be lost. */
+	scoped_guard(mutex, &job->lock)
+		job->fault_valid = false;
+
 	scoped_guard(mutex, &sched_job->tdev->sched_lock) {
 		drm_sched_job_arm(&sched_job->base);
 
@@ -272,6 +422,12 @@ static struct dma_fence *thames_job_run(struct drm_sched_job *sched_job)
 	if (unlikely(job->base.s_fence->finished.error))
 		return NULL;
 
+	if (thames_core_is_dead(core))
+		return ERR_PTR(-ENODEV);
+
+	if (thames_context_banned(job->file_priv))
+		return ERR_PTR(-ECANCELED);
+
 	/* The done fence keeps the seqno of the Job's first run. */
 	job->seqno = ++core->emit_seqno;
 	if (!dma_fence_was_initialized(job->done_fence))
@@ -285,6 +441,224 @@ static struct dma_fence *thames_job_run(struct drm_sched_job *sched_job)
 	}
 
 	return dma_fence_get(job->done_fence);
+}
+
+void thames_job_release_held(struct thames_core *core)
+{
+	struct thames_sched_job *job, *tmp;
+	LIST_HEAD(held);
+
+	scoped_guard(mutex, &core->job_lock)
+		list_splice_init(&core->held, &held);
+
+	list_for_each_entry_safe(job, tmp, &held, node) {
+		list_del_init(&job->node);
+		thames_sched_job_put(job);
+	}
+}
+
+/*
+ * Held, not freed: the system firmware may refuse the stop and the core run on.
+ */
+void thames_job_fail_submitted(struct thames_core *core)
+{
+	struct thames_sched_job *job;
+	LIST_HEAD(lost);
+
+	scoped_guard(mutex, &core->job_lock)
+		list_splice_init(&core->submitted, &lost);
+
+	list_for_each_entry(job, &lost, node)
+		thames_job_fail_done_fence(job, -ENODEV);
+
+	scoped_guard(mutex, &core->job_lock)
+		list_splice_tail_init(&lost, &core->held);
+}
+
+static void thames_job_recover(struct thames_core *core, struct drm_sched_job *sched_job,
+			       struct thames_sched_job *bad,
+			       const struct thames_fault_record *record)
+{
+	struct drm_gpu_scheduler *sched = &core->sched;
+	struct thames_sched_job *job;
+	struct drm_sched_job *s_job;
+	unsigned int resubmitted = 0;
+	LIST_HEAD(lost);
+	int err;
+
+	drm_sched_wqueue_stop(sched);
+
+	/* Failed before drm_sched_stop(), so the stop finds it complete. */
+	if (bad) {
+		scoped_guard(mutex, &core->job_lock)
+			list_del_init(&bad->node);
+
+		dev_warn(core->dev, "Job seqno %llu of Context %u: the firmware faulted\n",
+			 bad->seqno, bad->file_priv->context_id);
+		thames_job_set_fault(bad, record);
+		thames_context_count_job(core, bad, true);
+		dma_fence_set_error(bad->done_fence, -EIO);
+		dma_fence_signal(bad->done_fence);
+		thames_sched_job_put(bad);
+	} else {
+		dev_warn(core->dev, THAMES_CORE_FMT
+			 ": the firmware faulted with its Ring empty (IERR 0x%llx, NRP 0x%llx)\n",
+			 THAMES_CORE_ARG(core), record->registers[THAMES_FAULT_REG_IERR],
+			 record->registers[THAMES_FAULT_REG_NRP]);
+	}
+
+	drm_sched_stop(sched, sched_job);
+
+	scoped_guard(mutex, &core->job_lock)
+		list_splice_init(&core->submitted, &lost);
+
+	/*
+	 * The Jobs on lost stay allocated until the reset has stopped the core,
+	 * which may still be running one of their Kernels.
+	 */
+	err = thames_core_reset(core);
+	if (err) {
+		thames_core_test_and_set_offline(core);
+		dev_crit(core->dev, THAMES_CORE_FMT
+			 " could not be reset (%d); it is offline until it is stopped and started again through remoteproc\n",
+			 THAMES_CORE_ARG(core), err);
+
+		list_for_each_entry(job, &lost, node)
+			thames_job_fail_done_fence(job, -ENODEV);
+
+		scoped_guard(mutex, &core->job_lock)
+			list_splice_tail_init(&lost, &core->held);
+
+		drm_sched_start(sched, -ENODEV);
+		return;
+	}
+
+	scoped_guard(mutex, &core->job_lock)
+		list_splice_tail_init(&lost, &core->held);
+
+	thames_job_release_held(core);
+
+	drm_sched_for_each_pending_job(s_job, sched, NULL) {
+		struct dma_fence *fence = thames_job_run(s_job);
+
+		if (IS_ERR_OR_NULL(fence)) {
+			thames_job_fail_done_fence(to_thames_sched_job(s_job),
+						   fence ? PTR_ERR(fence) : -ECANCELED);
+			continue;
+		}
+
+		s_job->s_fence->parent = fence;
+		resubmitted++;
+	}
+
+	dev_info(core->dev, THAMES_CORE_FMT " restarted, %u Jobs resubmitted\n",
+		 THAMES_CORE_ARG(core), resubmitted);
+
+	drm_sched_start(sched, 0);
+}
+
+/*
+ * Only job_lock: the core's fence lock may be held by a completion thread that
+ * died.
+ */
+static bool thames_job_in_completion(struct thames_core *core, struct thames_sched_job *job)
+{
+	struct thames_sched_job *pending;
+
+	if (dma_fence_is_signaled(&job->base.s_fence->finished))
+		return false;
+
+	guard(mutex)(&core->job_lock);
+	list_for_each_entry(pending, &core->submitted, node) {
+		if (pending == job)
+			return false;
+	}
+
+	return true;
+}
+
+static enum drm_gpu_sched_stat thames_job_timedout(struct drm_sched_job *sched_job)
+{
+	struct thames_sched_job *job = to_thames_sched_job(sched_job);
+	struct thames_sched_job *pending, *oldest = NULL;
+	struct thames_core *core = container_of(sched_job->sched, struct thames_core, sched);
+	struct thames_fault_record record;
+	LIST_HEAD(dead_jobs);
+	bool found = false;
+
+	if (core->completion_stuck)
+		return DRM_GPU_SCHED_STAT_ENODEV;
+
+	if (thames_job_in_completion(core, job)) {
+		if (core->unfinished_seqno != job->seqno) {
+			core->unfinished_seqno = job->seqno;
+			return DRM_GPU_SCHED_STAT_NO_HANG;
+		}
+
+		core->completion_stuck = true;
+		thames_core_test_and_set_offline(core);
+		dev_crit(core->dev, "Job seqno %llu on " THAMES_CORE_FMT
+			 ": its completion never finished; taking the core offline, a reboot is needed to use it again\n",
+			 job->seqno, THAMES_CORE_ARG(core));
+		return DRM_GPU_SCHED_STAT_ENODEV;
+	}
+
+	thames_job_complete(core);
+
+	scoped_guard(mutex, &core->job_lock) {
+		oldest = list_first_entry_or_null(&core->submitted, struct thames_sched_job, node);
+		list_for_each_entry(pending, &core->submitted, node) {
+			if (pending == job) {
+				found = true;
+				break;
+			}
+		}
+	}
+
+	if (!found)
+		return DRM_GPU_SCHED_STAT_NO_HANG;
+
+	if (!thames_core_is_dead(core) && thames_job_read_fault(core, oldest, &record) &&
+	    record.kind == DRM_THAMES_FAULT_FIRMWARE) {
+		thames_job_recover(core, sched_job, oldest, &record);
+		return DRM_GPU_SCHED_STAT_RESET;
+	}
+
+	if (!thames_core_is_dead(core) && thames_job_read_empty_ring_fault(core, oldest, &record)) {
+		thames_job_recover(core, sched_job, NULL, &record);
+		return DRM_GPU_SCHED_STAT_RESET;
+	}
+
+	/*
+	 * Without a firmware fault the core may still be running the Kernel: it
+	 * is taken offline, never stopped.
+	 */
+	if (thames_core_test_and_set_offline(core))
+		dev_crit(core->dev, "Job seqno %llu timed out on " THAMES_CORE_FMT
+			 "; taking the core offline until it is stopped and started again through remoteproc\n",
+			 job->seqno, THAMES_CORE_ARG(core));
+
+	drm_sched_stop(&core->sched, sched_job);
+
+	/*
+	 * The core may still be running these Jobs' Kernels: core->held keeps
+	 * the reference thames_job_hw_submit() took on each, and with it the
+	 * Job's Context and buffers.
+	 */
+	scoped_guard(mutex, &core->job_lock)
+		list_splice_init(&core->submitted, &dead_jobs);
+
+	list_for_each_entry(pending, &dead_jobs, node) {
+		dma_fence_set_error(pending->done_fence, -ENODEV);
+		dma_fence_signal(pending->done_fence);
+	}
+
+	scoped_guard(mutex, &core->job_lock)
+		list_splice_tail_init(&dead_jobs, &core->held);
+
+	drm_sched_start(&core->sched, -ENODEV);
+
+	return DRM_GPU_SCHED_STAT_RESET;
 }
 
 /*
@@ -308,6 +682,7 @@ static void thames_job_cancel(struct drm_sched_job *sched_job)
 
 static const struct drm_sched_backend_ops thames_sched_ops = {
 	.run_job = thames_job_run,
+	.timedout_job = thames_job_timedout,
 	.free_job = thames_sched_job_free,
 	.cancel_job = thames_job_cancel,
 };
@@ -319,7 +694,8 @@ int thames_job_init(struct thames_core *core)
 		.ops = &thames_sched_ops,
 		.num_rqs = 1,
 		.credit_limit = THAMES_RING_DEPTH,
-		.timeout = MAX_SCHEDULE_TIMEOUT,
+		.timeout = msecs_to_jiffies(THAMES_HOST_TIMEOUT_MS),
+		.timeout_wq = core->tdev->reset_wq,
 		.name = dev_name(core->dev),
 		.dev = core->dev,
 	};
@@ -329,6 +705,9 @@ int thames_job_init(struct thames_core *core)
 
 	spin_lock_init(&core->fence_lock);
 	mutex_init(&core->job_lock);
+	atomic_set(&core->dead, 0);
+	core->unfinished_seqno = 0;
+	core->completion_stuck = false;
 
 	INIT_LIST_HEAD(&core->submitted);
 	INIT_LIST_HEAD(&core->held);
@@ -418,6 +797,9 @@ int thames_job_suspend(struct thames_core *core)
 	cancel_delayed_work_sync(&sched->work_tdr);
 	drm_sched_wqueue_stop(sched);
 
+	if (thames_core_is_dead(core))
+		return 0;
+
 	scoped_guard(mutex, &core->job_lock)
 		pending = list_count_nodes(&core->submitted);
 	wait_ms = max_t(unsigned int, pending, 1) * THAMES_SUSPEND_TIMEOUT_MS;
@@ -448,6 +830,40 @@ void thames_job_resume(struct thames_core *core)
 {
 	drm_sched_resume_timeout(&core->sched, core->timeout_left);
 	drm_sched_wqueue_start(&core->sched);
+}
+
+static bool thames_job_ring_drained(struct thames_core *core)
+{
+	thames_job_complete(core);
+
+	guard(mutex)(&core->job_lock);
+	return list_empty(&core->submitted);
+}
+
+void thames_job_drain(struct thames_core *core)
+{
+	struct drm_gpu_scheduler *sched = &core->sched;
+	size_t pending;
+	bool drained;
+
+	drm_sched_wqueue_stop(sched);
+	cancel_delayed_work_sync(&sched->work_tdr);
+	drm_sched_wqueue_stop(sched);
+
+	if (thames_core_is_dead(core))
+		return;
+
+	scoped_guard(mutex, &core->job_lock)
+		pending = list_count_nodes(&core->submitted);
+
+	if (!pending)
+		return;
+
+	read_poll_timeout(thames_job_ring_drained, drained, drained, USEC_PER_MSEC,
+			  pending * THAMES_SUSPEND_TIMEOUT_MS * USEC_PER_MSEC, false, core);
+
+	cancel_delayed_work_sync(&sched->work_tdr);
+	drm_sched_wqueue_stop(sched);
 }
 
 int thames_job_open(struct thames_file_priv *thames_priv)
@@ -768,6 +1184,7 @@ static void thames_submit_syncs_signal(struct thames_submit_syncs *syncs, struct
 int thames_ioctl_job_submit(struct drm_device *dev, void *data, struct drm_file *file)
 {
 	struct drm_thames_job_submit *args = data;
+	struct thames_file_priv *file_priv = file->driver_priv;
 	struct thames_submit_syncs syncs = {};
 	struct thames_submit_bos *bos = NULL;
 	struct ww_acquire_ctx acquire_ctx;
@@ -788,6 +1205,13 @@ int thames_ioctl_job_submit(struct drm_device *dev, void *data, struct drm_file 
 	handles = thames_get_uobj_array(&args->jobs, sizeof(u32), sizeof(u32));
 	if (IS_ERR(handles))
 		return PTR_ERR(handles);
+
+	if (thames_context_banned(file_priv)) {
+		dev_warn_ratelimited(dev->dev, "Context %u is banned; submission refused\n",
+				     file_priv->context_id);
+		ret = -ECANCELED;
+		goto out_free;
+	}
 
 	ret = thames_submit_syncs_get(file, &args->syncs, &syncs);
 	if (ret)
@@ -856,6 +1280,7 @@ out_put:
 	thames_submit_bos_put(bos);
 out_syncs:
 	thames_submit_syncs_free(&syncs);
+out_free:
 	kvfree(handles);
 	return ret;
 }
@@ -879,3 +1304,30 @@ int thames_ioctl_job_destroy(struct drm_device *dev, void *data, struct drm_file
 	return 0;
 }
 
+int thames_job_query_fault(struct thames_file_priv *file_priv, struct drm_thames_job_fault *fault)
+{
+	struct thames_job *job;
+	int ret = 0;
+
+	xa_lock(&file_priv->jobs);
+	job = xa_load(&file_priv->jobs, fault->job);
+	if (job)
+		kref_get(&job->refcount);
+	xa_unlock(&file_priv->jobs);
+
+	if (!job)
+		return -ENOENT;
+
+	scoped_guard(mutex, &job->lock) {
+		if (job->fault_valid) {
+			fault->kind = job->fault_kind;
+			memcpy(fault->registers, job->fault_registers, sizeof(fault->registers));
+		} else {
+			ret = -ENOENT;
+		}
+	}
+
+	thames_job_put(job);
+
+	return ret;
+}
