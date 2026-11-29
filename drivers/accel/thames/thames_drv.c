@@ -58,6 +58,7 @@ static int thames_open(struct drm_device *dev, struct drm_file *file)
 	thames_priv->tdev = tdev;
 	kref_init(&thames_priv->refcount);
 	mutex_init(&thames_priv->mm_lock);
+	spin_lock_init(&thames_priv->fault_lock);
 
 	file->driver_priv = thames_priv;
 
@@ -172,6 +173,25 @@ static int thames_query_copy_out(struct drm_thames_dev_query *args, const void *
 	return 0;
 }
 
+static int thames_query_job_fault(struct thames_file_priv *file_priv,
+				  struct drm_thames_dev_query *args)
+{
+	struct drm_thames_job_fault fault = {};
+	int ret;
+
+	if (args->size < offsetofend(struct drm_thames_job_fault, job))
+		return -EINVAL;
+
+	if (get_user(fault.job, (u32 __user *)u64_to_user_ptr(args->pointer)))
+		return -EFAULT;
+
+	ret = thames_job_query_fault(file_priv, &fault);
+	if (ret)
+		return ret;
+
+	return thames_query_copy_out(args, &fault, sizeof(fault));
+}
+
 static int thames_query_caps(struct drm_device *dev, struct drm_thames_dev_query *args)
 {
 	struct thames_device *tdev = to_thames_device(dev);
@@ -191,6 +211,7 @@ static int thames_query_caps(struct drm_device *dev, struct drm_thames_dev_query
 
 static int thames_ioctl_dev_query(struct drm_device *dev, void *data, struct drm_file *file)
 {
+	struct thames_file_priv *file_priv = file->driver_priv;
 	struct drm_thames_dev_query *args = data;
 
 	switch (args->type) {
@@ -200,6 +221,12 @@ static int thames_ioctl_dev_query(struct drm_device *dev, void *data, struct drm
 			return 0;
 		}
 		return thames_query_caps(dev, args);
+	case DRM_THAMES_DEV_QUERY_JOB_FAULT:
+		if (!args->pointer) {
+			args->size = sizeof(struct drm_thames_job_fault);
+			return 0;
+		}
+		return thames_query_job_fault(file_priv, args);
 	default:
 		return -EINVAL;
 	}
@@ -339,12 +366,18 @@ static struct thames_device *thames_device_init(struct platform_device *pdev,
 	atomic64_set(&tdev->last_context_serial, seed);
 	atomic64_set(&tdev->mapping_generation, seed);
 
+	tdev->reset_wq = alloc_ordered_workqueue("thames-reset", 0);
+	if (!tdev->reset_wq)
+		return ERR_PTR(-ENOMEM);
+
 	return tdev;
 }
 
 static void thames_device_fini(struct thames_device *tdev)
 {
 	WARN_ON(tdev->num_cores > 0);
+
+	destroy_workqueue(tdev->reset_wq);
 }
 
 static int thames_platform_probe(struct platform_device *pdev)

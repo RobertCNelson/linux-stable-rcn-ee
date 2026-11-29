@@ -60,6 +60,14 @@ struct thames_core {
 	struct rproc_subdev subdev;
 	struct task_struct *rproc_caller;
 
+	/*
+	 * @completion_stuck: two timeouts found the Job of seqno
+	 * @unfinished_seqno taken off @submitted by thames_job_complete() but
+	 * with its finished fence not signalled.
+	 */
+	u64 unfinished_seqno;
+	bool completion_stuck;
+
 	struct drm_gpu_scheduler sched;
 	u64 fence_context;
 	u64 emit_seqno;
@@ -104,6 +112,7 @@ void thames_core_set_online(struct thames_core *core);
 int thames_core_init(struct thames_core *core);
 void thames_core_add_subdev(struct thames_core *core);
 void thames_core_fini(struct thames_core *core);
+int thames_core_reset(struct thames_core *core);
 bool thames_core_idles(struct thames_core *core);
 int thames_core_suspend(struct thames_core *core);
 int thames_core_resume(struct thames_core *core);

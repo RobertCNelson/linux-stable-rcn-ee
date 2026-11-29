@@ -60,17 +60,25 @@ struct thames_job {
 
 	/* Protects fault_valid, fault_kind and fault_registers. */
 	struct mutex lock;
+
+	bool fault_valid;
+	u32 fault_kind;
+	u64 fault_registers[DRM_THAMES_FAULT_REGISTERS];
 };
 
 int thames_ioctl_job_create(struct drm_device *dev, void *data, struct drm_file *file);
 int thames_ioctl_job_submit(struct drm_device *dev, void *data, struct drm_file *file);
 int thames_ioctl_job_destroy(struct drm_device *dev, void *data, struct drm_file *file);
+int thames_job_query_fault(struct thames_file_priv *file_priv, struct drm_thames_job_fault *fault);
 
 void thames_job_complete(struct thames_core *core);
+void thames_job_fail_submitted(struct thames_core *core);
+void thames_job_release_held(struct thames_core *core);
 
 int thames_job_init(struct thames_core *core);
 int thames_job_suspend(struct thames_core *core);
 void thames_job_resume(struct thames_core *core);
+void thames_job_drain(struct thames_core *core);
 void thames_job_fini(struct thames_core *core);
 int thames_job_open(struct thames_file_priv *thames_priv);
 void thames_job_close(struct thames_file_priv *thames_priv);
