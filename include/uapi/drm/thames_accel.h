@@ -322,6 +322,69 @@ struct drm_thames_dev_query {
 	__u64 pointer;
 };
 
+/*
+ * Starts a new transfer group.  The transfers are cut into groups, in array
+ * order: the first group starts at the first transfer, each later group at a
+ * transfer carrying this flag, and a Job without the flag is one group.  The
+ * firmware submits the first group before it enters the Kernel, and each
+ * later group, whole, when the Kernel asks for it with system call 2.  The
+ * flag on the first transfer, or a group holding more transfers on one
+ * channel than the channel queue depth of &drm_thames_caps.hardware_id, is
+ * refused with -EINVAL.
+ */
+#define DRM_THAMES_TRANSFER_GROUP	(1 << 0)
+
+/**
+ * struct drm_thames_transfer - One DRU transfer of a Job
+ *
+ * @words is a K3 DMA transfer record as the DRU takes it (SPRUIL1D 10.4.3.3,
+ * Table 10-63 for type 15), with its source and destination address fields
+ * holding a dsp_va of the Context.  &drm_thames_caps.transfer_types names
+ * the record types the kernel accepts; type 8, the 4D block move, is the
+ * only one.  A type 8 record walks both sides with the same counts, each
+ * with its own strides; words 14 and 15 are reserved in it and must be
+ * zero.
+ *
+ * The kernel computes the byte footprint of each side from the counts and
+ * strides, and refuses with -EINVAL any type, flag or mode whose footprint
+ * it cannot bound: a trigger other than global trigger 0, a nonzero format
+ * word, a zero count, and the indirect-address flags, which would let a
+ * record fetch addresses the kernel never checked.  A Kernel raises global
+ * trigger 0 and polls its channels through the DRU's real-time page, which
+ * every Context maps user read-write at the address the hardware fixes and
+ * which reaches the channels of the core the Job runs on.  The record's own
+ * flags say which loop level the trigger advances; a record with no
+ * trigger runs to completion once submitted.
+ *
+ * A side addresses either a span of one buffer bound in the Context, or a
+ * span of the L2 main or auxiliary aperture at the addresses the hardware
+ * fixes, which reaches the L2 of the core the Job runs on.  The buffer must
+ * have been created DRM_THAMES_BO_CONTIGUOUS, as the DRU walks physical
+ * addresses linearly and only such a buffer is one physical run, and a
+ * destination buffer must not have been created DRM_THAMES_BO_READ_ONLY or
+ * DRM_THAMES_BO_EXECUTABLE.  A side that breaks either rule, or that is
+ * not wholly inside one buffer or aperture, is refused with -EFAULT.
+ *
+ * The kernel translates both addresses once, at Job creation.  The firmware
+ * submits the groups as DRM_THAMES_TRANSFER_GROUP describes, and waits for
+ * the channels to drain after the Kernel returns, before the Job's fence
+ * signals.  The Job holds a reference on each buffer a transfer resolves
+ * to until the Job is destroyed and its last submission has completed.
+ */
+struct drm_thames_transfer {
+	/**
+	 * @channel: The DRU channel this transfer queues on, below the DRU
+	 * channel count of &drm_thames_caps.hardware_id.
+	 */
+	__u32 channel;
+
+	/** @flags: DRM_THAMES_TRANSFER_* bits; others MBZ. */
+	__u32 flags;
+
+	/** @words: The transfer record, sixteen 32-bit words, flags first. */
+	__u32 words[16];
+};
+
 /**
  * DRM_IOCTL_THAMES() - Build a thames IOCTL number
  * @__access: Access type. Must be R, W or RW.
