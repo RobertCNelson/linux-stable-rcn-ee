@@ -6,4 +6,7 @@ thames-y := \
 	thames_core.o \
 	thames_drv.o \
 	thames_gem.o \
+	thames_job.o \
 	thames_transfers.o
+
+CFLAGS_thames_job.o := -I$(src)
