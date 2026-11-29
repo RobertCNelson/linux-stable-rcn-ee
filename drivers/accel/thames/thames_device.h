@@ -59,6 +59,8 @@ struct thames_device {
 
 	struct ida ctx_ida;
 
+	struct workqueue_struct *reset_wq;
+
 	/*
 	 * The firmware keeps the last Context serial and mapping generation it
 	 * saw across a reload of this driver, so both count from the boot clock
