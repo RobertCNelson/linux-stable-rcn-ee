@@ -15,6 +15,7 @@
 #include "thames_device.h"
 
 struct drm_gem_dma_object;
+struct drm_thames_obj_array;
 
 struct thames_file_priv {
 	struct thames_device *tdev;
@@ -39,6 +40,21 @@ struct thames_file_priv {
 	struct drm_mm_node user_region;
 	struct drm_mm_node window_nodes[THAMES_NUM_WINDOWS];
 
+	struct list_head bindings;
+
+	/*
+	 * A core's TLB may still translate a removed binding while a Job of
+	 * this Context runs, so such a binding moves to @retired and keeps
+	 * its buffer until @job_count drops to zero.
+	 *
+	 * @job_count covers each submitted Job until it is cleaned up, not
+	 * until its done fence signals: a core that timed out may still be
+	 * running the Kernel when the fence signals.
+	 */
+	spinlock_t retire_lock;		/* Protects job_count and retired. */
+	unsigned int job_count;
+	struct list_head retired;
+
 	u32 context_id;
 
 	u64 context_serial;
@@ -48,5 +64,7 @@ struct thames_file_priv {
 };
 
 void thames_file_priv_put(struct thames_file_priv *priv);
+
+void *thames_get_uobj_array(const struct drm_thames_obj_array *in, u32 min_stride, u32 obj_size);
 
 #endif
