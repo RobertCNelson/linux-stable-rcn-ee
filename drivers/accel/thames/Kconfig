@@ -3,9 +3,14 @@
 config DRM_ACCEL_THAMES
 	tristate "Thames (support for TI C7x DSP accelerators)"
 	depends on DRM_ACCEL
+	depends on ARM64 || COMPILE_TEST
+	depends on !GENERIC_ATOMIC64	# for IOMMU_IO_PGTABLE_LPAE
+	depends on IOMMU_SUPPORT
+	depends on PAGE_SIZE_4KB || COMPILE_TEST
 	depends on TI_K3_DSP_REMOTEPROC
 	depends on REMOTEPROC
 	depends on MAILBOX
+	select IOMMU_IO_PGTABLE_LPAE
 	help
 	  Choose this option if you have a Texas Instruments J722S and want to
 	  use its C7x DSP cores as compute accelerators.

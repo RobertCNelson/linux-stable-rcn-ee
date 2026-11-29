@@ -50,6 +50,23 @@ struct thames_device {
 	struct thames_caps caps;
 	bool has_caps;
 
+	struct ida ctx_ida;
+
+	/*
+	 * The firmware keeps the last Context serial and mapping generation it
+	 * saw across a reload of this driver, so both count from the boot clock
+	 * and no number repeats one an earlier load handed out.
+	 */
+	atomic64_t last_context_serial;
+	atomic64_t mapping_generation;
+
+	struct ida asid_ida;
+	u32 asid_next;
+	struct mutex asid_lock;
+
+	struct list_head contexts;
+	struct mutex contexts_lock;
+
 };
 
 #define to_thames_device(drm_dev) \
