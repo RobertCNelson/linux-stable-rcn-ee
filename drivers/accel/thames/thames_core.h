@@ -10,6 +10,7 @@
 #include <linux/mutex_types.h>
 #include <linux/remoteproc.h>
 
+#include <drm/gpu_scheduler.h>
 
 #include "thames_abi.h"
 
@@ -41,6 +42,13 @@ struct thames_core {
 	struct mbox_chan *mbox_chan;
 
 	u32 ring_tail;
+	struct list_head submitted;
+	struct list_head held;
+
+	/* Protects submitted and held. */
+	struct mutex job_lock;
+
+	spinlock_t fence_lock;
 
 	/* Cleared only when the core attaches. */
 	atomic_t dead;
@@ -52,7 +60,12 @@ struct thames_core {
 	struct rproc_subdev subdev;
 	struct task_struct *rproc_caller;
 
+	struct drm_gpu_scheduler sched;
+	u64 fence_context;
+	u64 emit_seqno;
+
 	bool suspended;
+	unsigned long timeout_left;
 
 	struct resource l2sram;
 	struct resource l2aux;
@@ -91,6 +104,7 @@ void thames_core_set_online(struct thames_core *core);
 int thames_core_init(struct thames_core *core);
 void thames_core_add_subdev(struct thames_core *core);
 void thames_core_fini(struct thames_core *core);
+bool thames_core_idles(struct thames_core *core);
 int thames_core_suspend(struct thames_core *core);
 int thames_core_resume(struct thames_core *core);
 
