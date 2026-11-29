@@ -23,6 +23,7 @@
 #include "thames_core.h"
 #include "thames_drv.h"
 #include "thames_gem.h"
+#include "thames_transfers.h"
 
 static struct platform_device *drm_dev;
 static struct thames_device *tdev;
@@ -159,6 +160,8 @@ static int thames_query_caps(struct drm_device *dev, struct drm_thames_dev_query
 	const struct thames_caps *reported = &tdev->caps;
 	struct drm_thames_caps caps = {
 		.hardware_id = reported->hardware_id,
+		.max_transfers = THAMES_JOB_MAX_TRANSFERS,
+		.transfer_types = THAMES_TRANSFER_TYPES,
 		.dsp_va_range.dsp_va = THAMES_BIND_VA_START,
 		.dsp_va_range.size = THAMES_BIND_VA_END - THAMES_BIND_VA_START,
 		.user_region.dsp_va = THAMES_USER_REGION_BASE,
@@ -275,6 +278,10 @@ static struct thames_device *thames_device_init(struct platform_device *pdev,
 	if (err)
 		return ERR_PTR(err);
 
+	err = drmm_mutex_init(&tdev->ddev, &tdev->transfer_table_pool_lock);
+	if (err)
+		return ERR_PTR(err);
+
 	err = drmm_mutex_init(&tdev->ddev, &tdev->asid_lock);
 	if (err)
 		return ERR_PTR(err);
@@ -287,6 +294,7 @@ static struct thames_device *thames_device_init(struct platform_device *pdev,
 	if (err)
 		return ERR_PTR(err);
 
+	INIT_LIST_HEAD(&tdev->transfer_tables);
 	INIT_LIST_HEAD(&tdev->contexts);
 
 	tdev->asid_next = 1;
@@ -308,6 +316,8 @@ static void thames_device_fini(struct thames_device *tdev)
 
 static int thames_platform_probe(struct platform_device *pdev)
 {
+	size_t pool_offset = offsetof(struct thames_ipc, transfer_table_pool);
+	size_t pool_size = 0;
 	struct device_node *np;
 	unsigned int core = 0;
 	int err;
@@ -346,6 +356,7 @@ static int thames_platform_probe(struct platform_device *pdev)
 		}
 
 		tdev->num_cores++;
+		pool_size = max(pool_size, tdev->cores[core].ipc_size - pool_offset);
 		thames_core_add_subdev(&tdev->cores[core]);
 		core++;
 	}
@@ -354,6 +365,19 @@ static int thames_platform_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "No DSP core set up\n");
 		err = -ENODEV;
 		goto err_fini_dev;
+	}
+
+	/*
+	 * A core may attach only after the probe, so the map is sized from the
+	 * largest IPC memory, which holds any pool thames_core_read_caps()
+	 * accepts.
+	 */
+	tdev->transfer_table_pool_map =
+		drmm_kcalloc(&tdev->ddev, BITS_TO_LONGS(pool_size / THAMES_ABI_LINE_SIZE),
+			     sizeof(unsigned long), GFP_KERNEL);
+	if (!tdev->transfer_table_pool_map) {
+		err = -ENOMEM;
+		goto err_fini_cores;
 	}
 
 	err = drm_dev_register(&tdev->ddev, 0);
