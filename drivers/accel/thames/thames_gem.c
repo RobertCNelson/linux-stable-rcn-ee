@@ -13,7 +13,9 @@
 
 #include <drm/drm_device.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_file.h>
 #include <drm/drm_gem_dma_helper.h>
+#include <drm/drm_gem_shmem_helper.h>
 #include <drm/drm_print.h>
 #include <drm/drm_timeout.h>
 #include <drm/thames_accel.h>
@@ -22,6 +24,27 @@
 #include "thames_device.h"
 #include "thames_drv.h"
 #include "thames_gem.h"
+
+/* References the buffer, not the Context, whose destruction removes it. */
+struct thames_binding {
+	struct thames_gem_object *bo;
+	struct thames_file_priv *priv;
+	struct drm_mm_node mm;
+	struct list_head bo_link;
+	struct list_head context_link;
+};
+
+static int thames_bo_flags_to_prot(u32 flags)
+{
+	int prot = IOMMU_READ | IOMMU_CACHE;
+
+	if (!(flags & DRM_THAMES_BO_EXECUTABLE))
+		prot |= IOMMU_NOEXEC;
+	if (!(flags & (DRM_THAMES_BO_READ_ONLY | DRM_THAMES_BO_EXECUTABLE)))
+		prot |= IOMMU_WRITE;
+
+	return prot;
+}
 
 static size_t thames_pgsize(u64 addr, size_t size, size_t pgsize_max, size_t *count)
 {
@@ -100,6 +123,71 @@ static int thames_context_map(struct thames_file_priv *priv, u64 dsp_va, int pro
 	}
 
 	return 0;
+}
+
+static void thames_context_unmap(struct thames_file_priv *priv, u64 dsp_va, u64 size)
+{
+	unsigned int c;
+
+	for (c = 0; c < priv->tdev->num_cores; c++)
+		thames_pgtable_unmap(priv->pgtbl_ops[c], dsp_va, size, SZ_4K);
+}
+
+struct thames_gem_object *thames_context_find_bo(struct thames_file_priv *priv, u64 start,
+						 u64 end, u64 *offset)
+{
+	struct thames_binding *binding;
+	struct thames_gem_object *bo;
+	struct drm_mm_node *node;
+	unsigned int i;
+
+	guard(mutex)(&priv->mm_lock);
+
+	node = __drm_mm_interval_first(&priv->mm, start, start);
+	if (node == &priv->mm.head_node || node == &priv->first_page ||
+	    node == &priv->user_region)
+		return NULL;
+
+	for (i = 0; i < THAMES_NUM_WINDOWS; i++) {
+		if (node == &priv->window_nodes[i])
+			return NULL;
+	}
+
+	binding = container_of(node, struct thames_binding, mm);
+	bo = binding->bo;
+	if (end > node->start + bo->base.base.size)
+		return NULL;
+
+	drm_gem_object_get(&bo->base.base);
+
+	*offset = start - node->start;
+
+	return bo;
+}
+
+static struct thames_binding *thames_bo_find_binding(struct thames_gem_object *bo,
+						     struct thames_file_priv *priv)
+{
+	struct thames_binding *binding;
+
+	lockdep_assert_held(&priv->tdev->bindings_lock);
+
+	list_for_each_entry(binding, &bo->bindings, bo_link) {
+		if (binding->priv == priv)
+			return binding;
+	}
+
+	return NULL;
+}
+
+u64 thames_bo_dsp_va(struct thames_gem_object *bo, struct thames_file_priv *priv)
+{
+	struct thames_binding *binding;
+
+	guard(mutex)(&priv->tdev->bindings_lock);
+	binding = thames_bo_find_binding(bo, priv);
+
+	return binding ? binding->mm.start : 0;
 }
 
 /* Cyclic, so a freed ASID is not handed out again at once. */
@@ -224,6 +312,7 @@ static int thames_context_map_core_regions(struct thames_file_priv *priv)
 }
 
 static const struct drm_gem_object_funcs thames_gem_funcs;
+static const struct drm_gem_object_funcs thames_gem_shmem_funcs;
 
 struct drm_gem_object *thames_gem_create_object(struct drm_device *ddev, size_t size)
 {
@@ -233,9 +322,42 @@ struct drm_gem_object *thames_gem_create_object(struct drm_device *ddev, size_t 
 	if (!bo)
 		return ERR_PTR(-ENOMEM);
 
+	INIT_LIST_HEAD(&bo->bindings);
 	bo->base.base.funcs = &thames_gem_funcs;
 
 	return &bo->base.base;
+}
+
+/*
+ * The DSP reaches these pages only through the page tables, never by a DRU
+ * transfer.
+ */
+static struct thames_gem_object *thames_gem_create_shmem(struct drm_device *ddev, size_t size)
+{
+	struct thames_gem_object *bo;
+	struct sg_table *sgt;
+	int ret;
+
+	bo = kzalloc_obj(*bo, GFP_KERNEL);
+	if (!bo)
+		return ERR_PTR(-ENOMEM);
+
+	INIT_LIST_HEAD(&bo->bindings);
+	bo->shmem.base.funcs = &thames_gem_shmem_funcs;
+
+	ret = drm_gem_shmem_init(ddev, &bo->shmem, PAGE_ALIGN(size));
+	if (ret) {
+		kfree(bo);
+		return ERR_PTR(ret);
+	}
+
+	sgt = drm_gem_shmem_get_pages_sgt(&bo->shmem);
+	if (IS_ERR(sgt)) {
+		drm_gem_object_put(&bo->shmem.base);
+		return ERR_CAST(sgt);
+	}
+
+	return bo;
 }
 
 static struct drm_gem_dma_object *thames_context_alloc_user_pages(struct thames_file_priv *priv,
@@ -426,6 +548,9 @@ int thames_context_create(struct thames_file_priv *priv)
 
 	priv->context_id = ret;
 	priv->context_serial = atomic64_inc_return(&tdev->last_context_serial);
+	INIT_LIST_HEAD(&priv->bindings);
+	INIT_LIST_HEAD(&priv->retired);
+	spin_lock_init(&priv->retire_lock);
 
 	ret = thames_context_va_init(priv);
 	if (ret)
@@ -467,14 +592,76 @@ err_free_id:
 	return ret;
 }
 
+/*
+ * Unmaps the binding and moves it to the Context's retired list while the
+ * Context has a Job, or else to @put, whose buffer references the caller drops
+ * after releasing bindings_lock.
+ */
+static void thames_binding_remove(struct thames_binding *binding, struct list_head *put)
+{
+	struct thames_file_priv *priv = binding->priv;
+
+	lockdep_assert_held(&priv->tdev->bindings_lock);
+
+	thames_context_unmap(priv, binding->mm.start, binding->mm.size);
+	thames_context_bump_generation(priv);
+
+	scoped_guard(mutex, &priv->mm_lock)
+		drm_mm_remove_node(&binding->mm);
+
+	list_del(&binding->bo_link);
+
+	/*
+	 * After the new generation, so the firmware invalidates the TLB before
+	 * any Job counted from here on.
+	 */
+	scoped_guard(spinlock, &priv->retire_lock)
+		list_move_tail(&binding->context_link, priv->job_count ? &priv->retired : put);
+}
+
+static void thames_bindings_put(struct list_head *put)
+{
+	struct thames_binding *binding, *tmp;
+
+	list_for_each_entry_safe(binding, tmp, put, context_link) {
+		drm_gem_object_put(&binding->bo->base.base);
+		kfree(binding);
+	}
+}
+
+void thames_context_add_job(struct thames_file_priv *priv)
+{
+	guard(spinlock)(&priv->retire_lock);
+	priv->job_count++;
+}
+
+void thames_context_remove_job(struct thames_file_priv *priv)
+{
+	LIST_HEAD(put);
+
+	scoped_guard(spinlock, &priv->retire_lock) {
+		if (!--priv->job_count)
+			list_splice_init(&priv->retired, &put);
+	}
+
+	thames_bindings_put(&put);
+}
+
 void thames_context_destroy(struct thames_file_priv *priv)
 {
 	struct thames_device *tdev = priv->tdev;
+	struct thames_binding *binding, *tmp;
+	LIST_HEAD(put);
 
 	/*
 	 * Each submitted Job holds a reference on the Context until the Job is
 	 * cleaned up, so no Job can run on the mappings removed here.
 	 */
+	scoped_guard(mutex, &tdev->bindings_lock) {
+		list_for_each_entry_safe(binding, tmp, &priv->bindings, context_link)
+			thames_binding_remove(binding, &put);
+	}
+
 	scoped_guard(mutex, &tdev->contexts_lock)
 		list_del(&priv->context_node);
 
@@ -482,6 +669,7 @@ void thames_context_destroy(struct thames_file_priv *priv)
 
 	thames_context_pgtable_fini(priv);
 	thames_context_free_user_pages(priv);
+	thames_bindings_put(&put);
 	ida_free(&tdev->asid_ida, priv->asid);
 	ida_free(&tdev->ctx_ida, priv->context_id);
 
@@ -489,17 +677,298 @@ void thames_context_destroy(struct thames_file_priv *priv)
 		priv->context_id, priv->asid);
 }
 
+static int thames_context_map_sgt(struct thames_file_priv *priv, u64 dsp_va, int prot,
+				  struct sg_table *sgt)
+{
+	struct scatterlist *sg;
+	u64 offset = 0;
+	unsigned int i;
+	int ret;
+
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		ret = thames_context_map(priv, dsp_va + offset, prot, sg_dma_address(sg),
+					 sg_dma_len(sg));
+		if (ret) {
+			thames_context_unmap(priv, dsp_va, offset);
+			return ret;
+		}
+
+		offset += sg_dma_len(sg);
+	}
+
+	return 0;
+}
+
+static int thames_bo_bind(struct thames_file_priv *priv, struct thames_gem_object *bo,
+			  u64 dsp_va)
+{
+	size_t size = bo->base.base.size;
+	int prot = thames_bo_flags_to_prot(bo->flags);
+	struct thames_binding *binding;
+	int ret;
+
+	if (!IS_ALIGNED(dsp_va, PAGE_SIZE))
+		return -EINVAL;
+
+	if (dsp_va < THAMES_BIND_VA_START || dsp_va > THAMES_BIND_VA_END ||
+	    size > THAMES_BIND_VA_END - dsp_va)
+		return -EINVAL;
+
+	binding = kzalloc_obj(*binding);
+	if (!binding)
+		return -ENOMEM;
+
+	binding->bo = bo;
+	binding->priv = priv;
+	binding->mm.start = dsp_va;
+	binding->mm.size = size;
+
+	mutex_lock(&priv->tdev->bindings_lock);
+
+	if (thames_bo_find_binding(bo, priv)) {
+		ret = -EBUSY;
+		goto err_unlock;
+	}
+
+	scoped_guard(mutex, &priv->mm_lock)
+		ret = drm_mm_reserve_node(&priv->mm, &binding->mm);
+	if (ret)
+		goto err_unlock;
+
+	if (bo->flags & DRM_THAMES_BO_CONTIGUOUS)
+		ret = thames_context_map(priv, dsp_va, prot, bo->base.dma_addr, size);
+	else
+		ret = thames_context_map_sgt(priv, dsp_va, prot, bo->shmem.sgt);
+	if (ret) {
+		scoped_guard(mutex, &priv->mm_lock)
+			drm_mm_remove_node(&binding->mm);
+		goto err_unlock;
+	}
+
+	drm_gem_object_get(&bo->base.base);
+	list_add_tail(&binding->bo_link, &bo->bindings);
+	list_add_tail(&binding->context_link, &priv->bindings);
+	mutex_unlock(&priv->tdev->bindings_lock);
+
+	return 0;
+
+err_unlock:
+	mutex_unlock(&priv->tdev->bindings_lock);
+	kfree(binding);
+	return ret;
+}
+
+static int thames_bo_unbind(struct thames_file_priv *priv, struct thames_gem_object *bo)
+{
+	struct thames_binding *binding;
+	LIST_HEAD(put);
+	int ret = 0;
+
+	mutex_lock(&priv->tdev->bindings_lock);
+
+	binding = thames_bo_find_binding(bo, priv);
+	if (binding)
+		thames_binding_remove(binding, &put);
+	else
+		ret = -EINVAL;
+
+	mutex_unlock(&priv->tdev->bindings_lock);
+
+	thames_bindings_put(&put);
+
+	return ret;
+}
+
+/*
+ * Whether @file holds another handle to @obj, so that closing one handle of
+ * several keeps the binding.  A handle being deleted is already out of the
+ * file's table when this runs; at file close every handle is still in it, so a
+ * buffer with more than one handle, in any file, keeps its binding until the
+ * Context is destroyed.
+ */
+static bool thames_file_has_other_handle(struct drm_file *file, struct drm_gem_object *obj)
+{
+	struct drm_gem_object *iter;
+	int id;
+
+	if (READ_ONCE(obj->handle_count) == 1)
+		return false;
+
+	guard(spinlock)(&file->table_lock);
+	idr_for_each_entry(&file->object_idr, iter, id) {
+		if (iter == obj)
+			return true;
+	}
+
+	return false;
+}
+
+static void thames_gem_close(struct drm_gem_object *obj, struct drm_file *file)
+{
+	struct thames_file_priv *priv = file->driver_priv;
+	struct thames_binding *binding;
+	LIST_HEAD(put);
+
+	if (thames_file_has_other_handle(file, obj))
+		return;
+
+	scoped_guard(mutex, &priv->tdev->bindings_lock) {
+		binding = thames_bo_find_binding(to_thames_bo(obj), priv);
+		if (binding)
+			thames_binding_remove(binding, &put);
+	}
+
+	thames_bindings_put(&put);
+}
+
 static void thames_gem_bo_free(struct drm_gem_object *obj)
 {
 	drm_gem_dma_free(to_drm_gem_dma_obj(obj));
 }
 
+static void thames_gem_shmem_bo_free(struct drm_gem_object *obj)
+{
+	struct thames_gem_object *bo = to_thames_bo(obj);
+
+	drm_gem_free_mmap_offset(obj);
+	drm_gem_shmem_free(&bo->shmem);
+}
+
 static const struct drm_gem_object_funcs thames_gem_funcs = {
 	.free = thames_gem_bo_free,
+	.close = thames_gem_close,
 	.print_info = drm_gem_dma_object_print_info,
 	.get_sg_table = drm_gem_dma_object_get_sg_table,
 	.vmap = drm_gem_dma_object_vmap,
 	.mmap = drm_gem_dma_object_mmap,
 	.vm_ops = &drm_gem_dma_vm_ops,
 };
+
+static const struct drm_gem_object_funcs thames_gem_shmem_funcs = {
+	.free = thames_gem_shmem_bo_free,
+	.close = thames_gem_close,
+	.print_info = drm_gem_shmem_object_print_info,
+	.pin = drm_gem_shmem_object_pin,
+	.unpin = drm_gem_shmem_object_unpin,
+	.get_sg_table = drm_gem_shmem_object_get_sg_table,
+	.vmap = drm_gem_shmem_object_vmap,
+	.vunmap = drm_gem_shmem_object_vunmap,
+	.mmap = drm_gem_shmem_object_mmap,
+	.vm_ops = &drm_gem_shmem_vm_ops,
+};
+
+int thames_ioctl_bo_create(struct drm_device *ddev, void *data, struct drm_file *file)
+{
+	struct drm_thames_bo_create *args = data;
+	struct thames_gem_object *bo;
+	struct drm_gem_dma_object *mem;
+	int ret;
+
+	if (args->handle)
+		return -EINVAL;
+
+	if (!args->size)
+		return -EINVAL;
+
+	if (args->flags & ~(DRM_THAMES_BO_READ_ONLY | DRM_THAMES_BO_EXECUTABLE |
+			    DRM_THAMES_BO_CONTIGUOUS))
+		return -EINVAL;
+
+	if (args->flags & DRM_THAMES_BO_CONTIGUOUS) {
+		mem = drm_gem_dma_create(ddev, args->size);
+		if (IS_ERR(mem)) {
+			dev_err_ratelimited(ddev->dev,
+					    "Failed to allocate a contiguous buffer of %llu bytes, the CMA pool may be too small (see the cma= kernel parameter)\n",
+					    args->size);
+			return PTR_ERR(mem);
+		}
+		bo = to_thames_bo(&mem->base);
+	} else {
+		bo = thames_gem_create_shmem(ddev, args->size);
+		if (IS_ERR(bo))
+			return PTR_ERR(bo);
+	}
+
+	bo->flags = args->flags;
+	/* Once it has a handle, another thread of the client can free it. */
+	args->size = bo->base.base.size;
+
+	ret = drm_gem_handle_create(file, &bo->base.base, &args->handle);
+	drm_gem_object_put(&bo->base.base);
+	if (ret)
+		dev_err(ddev->dev, "Failed to create gem handle: %d", ret);
+
+	return ret;
+}
+
+static int thames_bind_exec_op(struct drm_file *file, const struct drm_thames_bind_op *op)
+{
+	struct thames_file_priv *priv = file->driver_priv;
+	struct drm_gem_object *obj;
+	int ret;
+
+	if (op->flags & ~DRM_THAMES_BIND_OP_UNBIND)
+		return -EINVAL;
+
+	if ((op->flags & DRM_THAMES_BIND_OP_UNBIND) && op->dsp_va)
+		return -EINVAL;
+
+	obj = drm_gem_object_lookup(file, op->handle);
+	if (!obj)
+		return -ENOENT;
+
+	if (op->flags & DRM_THAMES_BIND_OP_UNBIND)
+		ret = thames_bo_unbind(priv, to_thames_bo(obj));
+	else
+		ret = thames_bo_bind(priv, to_thames_bo(obj), op->dsp_va);
+
+	drm_gem_object_put(obj);
+
+	return ret;
+}
+
+int thames_ioctl_bo_bind(struct drm_device *ddev, void *data, struct drm_file *file)
+{
+	struct drm_thames_bo_bind *args = data;
+	struct drm_thames_bind_op *ops;
+	int ret = 0;
+	u32 i;
+
+	if (args->flags || args->pad)
+		return -EINVAL;
+
+	ops = thames_get_uobj_array(&args->ops, sizeof(*ops), sizeof(*ops));
+	if (IS_ERR(ops))
+		return PTR_ERR(ops);
+
+	for (i = 0; i < args->ops.count; i++) {
+		ret = thames_bind_exec_op(file, &ops[i]);
+		if (ret) {
+			args->ops.count = i;
+			break;
+		}
+	}
+
+	kvfree(ops);
+
+	return ret;
+}
+
+int thames_ioctl_bo_mmap_offset(struct drm_device *ddev, void *data, struct drm_file *file)
+{
+	struct drm_thames_bo_mmap_offset *args = data;
+	struct drm_gem_object *obj;
+
+	if (args->pad)
+		return -EINVAL;
+
+	obj = drm_gem_object_lookup(file, args->handle);
+	if (!obj)
+		return -ENOENT;
+
+	args->offset = drm_vma_node_offset_addr(&obj->vma_node);
+	drm_gem_object_put(obj);
+
+	return 0;
+}
 

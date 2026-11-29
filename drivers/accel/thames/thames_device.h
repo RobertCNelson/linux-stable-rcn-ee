@@ -67,6 +67,13 @@ struct thames_device {
 	struct list_head contexts;
 	struct mutex contexts_lock;
 
+	/*
+	 * Protects every buffer's and every Context's list of bindings.  One
+	 * lock for the device, as a buffer shared through a dma-buf is bound in
+	 * several files' Contexts.
+	 */
+	struct mutex bindings_lock;
+
 };
 
 #define to_thames_device(drm_dev) \
