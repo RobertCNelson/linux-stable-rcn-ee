@@ -23,6 +23,7 @@
 #include "thames_core.h"
 #include "thames_device.h"
 #include "thames_gem.h"
+#include "thames_job.h"
 #include "thames_transfers.h"
 
 #define THAMES_RESTART_TIMEOUT_MS	5000
@@ -325,6 +326,7 @@ static void thames_mbox_rx(struct mbox_client *cl, void *mssg)
 
 	dev_dbg(core->dev, "Doorbell on " THAMES_CORE_FMT ": 0x%x\n", THAMES_CORE_ARG(core),
 		(u32)(uintptr_t)mssg);
+	thames_job_complete(core);
 }
 
 /*
@@ -357,14 +359,36 @@ static void thames_core_free_doorbell(struct thames_core *core)
 	core->mbox_chan = NULL;
 }
 
+/* With every core offline all stay ready, so an entity keeps a run queue. */
+static void thames_core_update_sched_ready(struct thames_device *tdev)
+{
+	bool any_online = false;
+	unsigned int i;
+
+	guard(mutex)(&tdev->sched_lock);
+
+	for (i = 0; i < tdev->num_cores; i++)
+		any_online |= !thames_core_is_dead(&tdev->cores[i]);
+
+	for (i = 0; i < tdev->num_cores; i++)
+		tdev->cores[i].sched.ready = !any_online ||
+					     !thames_core_is_dead(&tdev->cores[i]);
+}
+
 bool thames_core_test_and_set_offline(struct thames_core *core)
 {
-	return !atomic_xchg(&core->dead, 1);
+	bool was_online = !atomic_xchg(&core->dead, 1);
+
+	thames_core_update_sched_ready(core->tdev);
+
+	return was_online;
 }
 
 void thames_core_set_online(struct thames_core *core)
 {
 	atomic_set(&core->dead, 0);
+
+	thames_core_update_sched_ready(core->tdev);
 }
 
 static int thames_core_rproc_boot(struct thames_core *core)
@@ -505,9 +529,17 @@ int thames_core_init(struct thames_core *core)
 	if (err)
 		goto err_put;
 
-	err = thames_core_request_doorbell(core);
+	/*
+	 * Before the doorbell: requesting it delivers at once a word the core
+	 * wrote while no driver was loaded.
+	 */
+	err = thames_job_init(core);
 	if (err)
 		goto err_unmap;
+
+	err = thames_core_request_doorbell(core);
+	if (err)
+		goto err_job;
 
 	/*
 	 * As late as possible, since a driver cannot drop a managed link: a
@@ -533,6 +565,8 @@ int thames_core_init(struct thames_core *core)
 
 err_doorbell:
 	thames_core_free_doorbell(core);
+err_job:
+	thames_job_fini(core);
 err_unmap:
 	thames_core_unmap_ipc(core);
 err_put:
@@ -583,6 +617,7 @@ void thames_core_fini(struct thames_core *core)
 
 	if (core->mbox_chan)
 		thames_core_free_doorbell(core);
+	thames_job_fini(core);
 	/*
 	 * Drop only our reference and keep the boot count: the core runs on
 	 * for the next load to reattach to; only a reset or a suspend, which
@@ -596,6 +631,25 @@ void thames_core_fini(struct thames_core *core)
 }
 
 /*
+ * The system firmware accepts a stop only of a core in IDLE.  The firmware
+ * idles once it has taken every entry on the Ring, and after its own fault,
+ * which leaves the head on the faulting entry.
+ */
+bool thames_core_idles(struct thames_core *core)
+{
+	u32 head = READ_ONCE(core->ipc->ring.head);
+	u32 slot = head % THAMES_RING_DEPTH;
+	struct thames_fault_record *record = &core->ipc->fault_records[slot];
+
+	if (head == core->ring_tail)
+		return true;
+
+	/* Read the fault record after the head that says it is there. */
+	rmb();
+	return READ_ONCE(record->kind) == DRM_THAMES_FAULT_FIRMWARE;
+}
+
+/*
  * rproc_shutdown() stops the core only when it drops the last power count.  The
  * core holds one: the count remoteproc took to boot or attach it, or the one
  * the driver's own rproc_boot() took back after a resume.  A count anyone else
@@ -605,6 +659,10 @@ int thames_core_suspend(struct thames_core *core)
 {
 	struct rproc *rproc = core->rproc;
 	int err;
+
+	err = thames_job_suspend(core);
+	if (err)
+		return err;
 
 	if (core->suspended)
 		return 0;
@@ -623,8 +681,10 @@ int thames_core_suspend(struct thames_core *core)
 		thames_core_rproc_boot(core);
 		err = -EBUSY;
 	}
-	if (err)
+	if (err) {
+		thames_job_resume(core);
 		return err;
+	}
 
 	core->suspended = true;
 	return 0;
@@ -678,5 +738,6 @@ offline:
 		 " did not come back from the suspend (%d); it is offline until it is stopped and started again through remoteproc\n",
 		 THAMES_CORE_ARG(core), err);
 restart:
+	thames_job_resume(core);
 	return err;
 }
