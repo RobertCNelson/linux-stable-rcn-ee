@@ -102,6 +102,41 @@ static void thames_postclose(struct drm_device *dev, struct drm_file *file)
 	thames_file_priv_put(thames_priv);
 }
 
+void *thames_get_uobj_array(const struct drm_thames_obj_array *in, u32 min_stride, u32 obj_size)
+{
+	void __user *in_ptr = u64_to_user_ptr(in->array);
+	void *out, *out_ptr;
+	int ret;
+	u32 i;
+
+	if (!in->count)
+		return NULL;
+
+	if (in->stride < min_stride)
+		return ERR_PTR(-EINVAL);
+
+	if (in->stride == obj_size)
+		return vmemdup_array_user(in_ptr, in->count, obj_size);
+
+	out = kvmalloc_array(in->count, obj_size, GFP_KERNEL);
+	if (!out)
+		return ERR_PTR(-ENOMEM);
+
+	out_ptr = out;
+	for (i = 0; i < in->count; i++) {
+		ret = copy_struct_from_user(out_ptr, obj_size, in_ptr, in->stride);
+		if (ret) {
+			kvfree(out);
+			return ERR_PTR(ret);
+		}
+
+		out_ptr += obj_size;
+		in_ptr += in->stride;
+	}
+
+	return out;
+}
+
 #define THAMES_DRIVER_MAJOR 1
 #define THAMES_DRIVER_MINOR 0
 
@@ -124,6 +159,8 @@ static int thames_query_caps(struct drm_device *dev, struct drm_thames_dev_query
 	const struct thames_caps *reported = &tdev->caps;
 	struct drm_thames_caps caps = {
 		.hardware_id = reported->hardware_id,
+		.dsp_va_range.dsp_va = THAMES_BIND_VA_START,
+		.dsp_va_range.size = THAMES_BIND_VA_END - THAMES_BIND_VA_START,
 		.user_region.dsp_va = THAMES_USER_REGION_BASE,
 		.user_region.size = THAMES_USER_REGION_SIZE,
 	};
@@ -166,11 +203,17 @@ static int thames_ioctl_##func##_entered(struct drm_device *dev, void *data,	\
 	return ret;								\
 }
 
+THAMES_IOCTL_ENTERED(bo_create)
+THAMES_IOCTL_ENTERED(bo_mmap_offset)
 THAMES_IOCTL_ENTERED(dev_query)
+THAMES_IOCTL_ENTERED(bo_bind)
 
 static const struct drm_ioctl_desc thames_drm_driver_ioctls[] = {
 #define THAMES_IOCTL(n, func) DRM_IOCTL_DEF_DRV(THAMES_##n, thames_ioctl_##func, 0)
+	THAMES_IOCTL(BO_CREATE, bo_create_entered),
+	THAMES_IOCTL(BO_MMAP_OFFSET, bo_mmap_offset_entered),
 	THAMES_IOCTL(DEV_QUERY, dev_query_entered),
+	THAMES_IOCTL(BO_BIND, bo_bind_entered),
 };
 
 DEFINE_DRM_ACCEL_FOPS(thames_accel_driver_fops);
@@ -237,6 +280,10 @@ static struct thames_device *thames_device_init(struct platform_device *pdev,
 		return ERR_PTR(err);
 
 	err = drmm_mutex_init(&tdev->ddev, &tdev->contexts_lock);
+	if (err)
+		return ERR_PTR(err);
+
+	err = drmm_mutex_init(&tdev->ddev, &tdev->bindings_lock);
 	if (err)
 		return ERR_PTR(err);
 
