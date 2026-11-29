@@ -5,11 +5,14 @@ config DRM_ACCEL_THAMES
 	depends on DRM_ACCEL
 	depends on ARM64 || COMPILE_TEST
 	depends on !GENERIC_ATOMIC64	# for IOMMU_IO_PGTABLE_LPAE
+	depends on MMU
 	depends on IOMMU_SUPPORT
 	depends on PAGE_SIZE_4KB || COMPILE_TEST
 	depends on TI_K3_DSP_REMOTEPROC
 	depends on REMOTEPROC
 	depends on MAILBOX
+	select DRM_GEM_DMA_HELPER
+	select DRM_GEM_SHMEM_HELPER
 	select IOMMU_IO_PGTABLE_LPAE
 	help
 	  Choose this option if you have a Texas Instruments J722S and want to
