@@ -28,6 +28,8 @@
 
 #define THAMES_RESTART_TIMEOUT_MS	5000
 
+#define THAMES_IDLE_TIMEOUT_MS		2000
+
 /*
  * The IPC memory is the core's first memory-region, which remoteproc allocates
  * from only for virtio rings and carveouts this firmware does not have.
@@ -422,6 +424,7 @@ static bool thames_core_rproc_is_ours(struct thames_core *core)
 static void thames_core_subdev_stop(struct rproc_subdev *subdev, bool crashed)
 {
 	struct thames_core *core = container_of(subdev, struct thames_core, subdev);
+	bool idle;
 
 	if (thames_core_rproc_is_ours(core))
 		return;
@@ -430,6 +433,19 @@ static void thames_core_subdev_stop(struct rproc_subdev *subdev, bool crashed)
 		dev_warn(core->dev, THAMES_CORE_FMT
 			 " is stopped through remoteproc; it is offline until remoteproc starts it again\n",
 			 THAMES_CORE_ARG(core));
+
+	/* Its fence lock may be held by a thread that never returns. */
+	if (core->completion_stuck)
+		return;
+
+	if (!crashed &&
+	    read_poll_timeout(thames_core_idles, idle, idle, USEC_PER_MSEC,
+			      THAMES_IDLE_TIMEOUT_MS * USEC_PER_MSEC, false, core))
+		dev_crit(core->dev, THAMES_CORE_FMT " is not known to idle; remoteproc stops it all the same\n",
+			 THAMES_CORE_ARG(core));
+
+	thames_job_complete(core);
+	thames_job_fail_submitted(core);
 }
 
 /* Under the core's rproc lock. */
@@ -462,8 +478,10 @@ static int thames_core_attach(struct thames_core *core)
 	core->ring_tail = head;
 	thames_context_rewrite_entries(core);
 	thames_transfers_rewrite(core);
+	thames_job_release_held(core);
 
 	core->suspended = false;
+	core->unfinished_seqno = 0;
 
 	if (!tdev->has_caps) {
 		tdev->caps = caps;
@@ -483,6 +501,13 @@ static int thames_core_subdev_start(struct rproc_subdev *subdev)
 
 	if (thames_core_rproc_is_ours(core))
 		return 0;
+
+	if (core->completion_stuck) {
+		dev_crit(core->dev, THAMES_CORE_FMT
+			 " stays offline: a completion of its never finished, a reboot is needed to use it again\n",
+			 THAMES_CORE_ARG(core));
+		return 0;
+	}
 
 	err = thames_core_attach(core);
 	if (err) {
@@ -615,6 +640,7 @@ void thames_core_fini(struct thames_core *core)
 	scoped_guard(mutex, &core->rproc->lock)
 		rproc_remove_subdev(core->rproc, &core->subdev);
 
+	thames_job_drain(core);
 	if (core->mbox_chan)
 		thames_core_free_doorbell(core);
 	thames_job_fini(core);
@@ -649,11 +675,50 @@ bool thames_core_idles(struct thames_core *core)
 	return READ_ONCE(record->kind) == DRM_THAMES_FAULT_FIRMWARE;
 }
 
+/* Runs on reset_wq, the ordered queue the timeout handler runs on. */
+int thames_core_reset(struct thames_core *core)
+{
+	struct thames_caps caps = {};
+	struct rproc *rproc = core->rproc;
+	bool idle;
+	int err;
+
+	err = read_poll_timeout(thames_core_idles, idle, idle, USEC_PER_MSEC,
+				THAMES_IDLE_TIMEOUT_MS * USEC_PER_MSEC, false, core);
+	if (err) {
+		dev_crit(core->dev, THAMES_CORE_FMT " is not known to idle; not stopping it\n",
+			 THAMES_CORE_ARG(core));
+		return -EBUSY;
+	}
+
+	dev_warn(core->dev, "Resetting " THAMES_CORE_FMT "\n", THAMES_CORE_ARG(core));
+
+	err = thames_core_rproc_shutdown(core);
+	if (!err && rproc->state != RPROC_OFFLINE) {
+		dev_err(core->dev, THAMES_CORE_FMT " is kept running by another power count; not resetting it\n",
+			THAMES_CORE_ARG(core));
+		thames_core_rproc_boot(core);
+		return -EBUSY;
+	}
+	if (err)
+		return err;
+
+	err = thames_core_rproc_boot(core);
+	if (err)
+		return err;
+
+	err = thames_core_wait_handshake(core);
+	if (err)
+		return err;
+
+	return thames_core_read_handshake(core, &caps);
+}
+
 /*
  * rproc_shutdown() stops the core only when it drops the last power count.  The
  * core holds one: the count remoteproc took to boot or attach it, or the one
- * the driver's own rproc_boot() took back after a resume.  A count anyone else
- * holds keeps the core running, and the suspend is refused.
+ * the driver's own rproc_boot() took back after a reset or a resume.  A count
+ * anyone else holds keeps the core running, and the suspend is refused.
  */
 int thames_core_suspend(struct thames_core *core)
 {
