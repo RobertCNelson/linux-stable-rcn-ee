@@ -22,6 +22,7 @@
 #include "thames_abi.h"
 #include "thames_core.h"
 #include "thames_device.h"
+#include "thames_gem.h"
 
 #define THAMES_RESTART_TIMEOUT_MS	5000
 
@@ -140,8 +141,16 @@ static int thames_core_read_caps(struct thames_core *core, struct thames_handsha
 		return -EINVAL;
 	}
 
-	if (tdev->has_caps && memcmp(caps, &tdev->caps, sizeof(*caps))) {
-		dev_err(core->dev, "Capabilities or window sizes differ from the first core's\n");
+	/*
+	 * A Context maps every core's DRU channels when the Context is
+	 * created, from channel 0 on a core that has not attached yet, so a
+	 * core attaching later must report the first channel its Contexts map.
+	 */
+	if (tdev->has_caps &&
+	    (memcmp(caps, &tdev->caps, sizeof(*caps)) ||
+	     dru_kernel_channel_first != core->dru_kernel_channel_first)) {
+		dev_err(core->dev,
+			"Capabilities, window sizes or first DRU channel differ from those the device was set up with\n");
 		return -EINVAL;
 	}
 
@@ -410,6 +419,7 @@ static int thames_core_attach(struct thames_core *core)
 	}
 
 	core->ring_tail = head;
+	thames_context_rewrite_entries(core);
 
 	core->suspended = false;
 
@@ -640,6 +650,7 @@ int thames_core_resume(struct thames_core *core)
 	}
 	core->ring_tail = head;
 
+	thames_context_rewrite_entries(core);
 	goto restart;
 
 offline:
