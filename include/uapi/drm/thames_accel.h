@@ -258,6 +258,11 @@ enum drm_thames_dev_query_type {
 	/** @DRM_THAMES_DEV_QUERY_CAPS: The capability query, &drm_thames_caps. */
 	DRM_THAMES_DEV_QUERY_CAPS = 0,
 
+	/**
+	 * @DRM_THAMES_DEV_QUERY_JOB_FAULT: The fault record of a failed Job,
+	 * &drm_thames_job_fault.
+	 */
+	DRM_THAMES_DEV_QUERY_JOB_FAULT,
 };
 
 /**
@@ -339,7 +344,12 @@ enum drm_thames_fault_kind {
 
 	/**
 	 * @DRM_THAMES_FAULT_FIRMWARE: The firmware took an exception in
-	 * supervisor mode while running this Job.  The core was reset.
+	 * supervisor mode while running this Job.  The kernel driver resets the
+	 * core and runs the other Jobs that were on its Ring again, on the same
+	 * fences.  Such a Job may have started before the reset, so its Kernel
+	 * may run twice, the second time from its start: a Kernel that reads
+	 * what it wrote in place must not rely on a single run.  When the reset
+	 * fails, the core goes offline and those Jobs fail with -ENODEV.
 	 */
 	DRM_THAMES_FAULT_FIRMWARE,
 
@@ -351,6 +361,93 @@ enum drm_thames_fault_kind {
 	 * and are 0 for transfers that did not drain.
 	 */
 	DRM_THAMES_FAULT_TIMEOUT,
+};
+
+/**
+ * enum drm_thames_fault_register - Index into &drm_thames_job_fault.registers
+ *
+ * The control registers the fault handler saves, by the names SPRUIP0 gives
+ * them.  A register another core generation reports is appended here and at the
+ * end of &drm_thames_job_fault.registers, which the query's size convention
+ * lets grow; a register the firmware did not save reads 0.
+ */
+enum drm_thames_fault_register {
+	/** @DRM_THAMES_REG_IERR: Internal exception report register. */
+	DRM_THAMES_REG_IERR = 0,
+
+	/** @DRM_THAMES_REG_IEAR: Internal exception address register. */
+	DRM_THAMES_REG_IEAR,
+
+	/** @DRM_THAMES_REG_IESR: Internal exception status register. */
+	DRM_THAMES_REG_IESR,
+
+	/** @DRM_THAMES_REG_NRP: The return pointer saved at the exception, the faulting PC. */
+	DRM_THAMES_REG_NRP,
+
+	/** @DRM_THAMES_REG_NTSR: The task state register saved at the exception. */
+	DRM_THAMES_REG_NTSR,
+
+	/**
+	 * @DRM_THAMES_REG_SE0_FAR: Streaming engine 0's fault address register:
+	 * the virtual address of the earliest fault on stream 0, 128-byte
+	 * aligned; 0 when no stream has faulted since one last closed, or the
+	 * engine could not capture the address.
+	 */
+	DRM_THAMES_REG_SE0_FAR,
+
+	/**
+	 * @DRM_THAMES_REG_SE0_FSR: Streaming engine 0's fault status register:
+	 * bit 12 ERROR and a 12-bit syndrome below it, SPRUIP0 figures 3-139 to
+	 * 3-144.
+	 */
+	DRM_THAMES_REG_SE0_FSR,
+
+	/**
+	 * @DRM_THAMES_REG_SE1_FAR: Streaming engine 1's fault address register:
+	 * the virtual address of the earliest fault on stream 1, 128-byte
+	 * aligned; 0 when no stream has faulted since one last closed, or the
+	 * engine could not capture the address.
+	 */
+	DRM_THAMES_REG_SE1_FAR,
+
+	/**
+	 * @DRM_THAMES_REG_SE1_FSR: Streaming engine 1's fault status register:
+	 * bit 12 ERROR and a 12-bit syndrome below it, SPRUIP0 figures 3-139 to
+	 * 3-144.
+	 */
+	DRM_THAMES_REG_SE1_FSR,
+};
+
+#define DRM_THAMES_FAULT_REGISTERS	9
+
+/**
+ * struct drm_thames_job_fault - Argument of DRM_THAMES_DEV_QUERY_JOB_FAULT
+ *
+ * The fault the device reported for the Job's last failed submission, with
+ * the saved registers raw, for userspace to decode.  Every kind counts
+ * towards the Context's ban.  The record is cleared whenever the Job is
+ * submitted, a refused submit call not counting, and set when a submission
+ * of it fails with a fault.  The query returns -ENOENT while the record is
+ * clear or when @job names no Job, and -EINVAL when
+ * &drm_thames_dev_query.size does not cover @job.  A client that submits a
+ * Job again before its last submission completed may read the earlier
+ * one's record.
+ */
+struct drm_thames_job_fault {
+	/** @job: Handle of the Job, input. */
+	__u32 job;
+
+	/** @kind: One of &enum drm_thames_fault_kind. */
+	__u32 kind;
+
+	/**
+	 * @registers: The saved control registers, indexed by
+	 * &enum drm_thames_fault_register.  For a timeout only NRP, NTSR and the
+	 * four stream registers, the Kernel's PC and TSR and the streams' state
+	 * when the timer interrupted it; every register is 0 when the timeout
+	 * is transfers that did not drain after the Kernel returned.
+	 */
+	__u64 registers[DRM_THAMES_FAULT_REGISTERS];
 };
 
 /**
