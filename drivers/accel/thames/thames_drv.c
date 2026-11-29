@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Copyright 2026 Texas Instruments Incorporated - https://www.ti.com/ */
+
+#include <linux/dma-mapping.h>
+#include <linux/err.h>
+#include <linux/idr.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/pm.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/timekeeping.h>
+#include <linux/uaccess.h>
+#include <linux/workqueue.h>
+
+#include <drm/drm_accel.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_ioctl.h>
+#include <drm/drm_managed.h>
+#include <drm/thames_accel.h>
+
+#include "thames_core.h"
+#include "thames_drv.h"
+
+static struct platform_device *drm_dev;
+static struct thames_device *tdev;
+
+static const struct of_device_id thames_dsp_of_match[] = {
+	{ .compatible = "ti,am62a-c7xv-dsp" },
+	{}
+};
+
+static int thames_open(struct drm_device *dev, struct drm_file *file)
+{
+	struct thames_device *tdev = to_thames_device(dev);
+	struct thames_file_priv *thames_priv;
+	int ret, idx;
+
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
+
+	/* Pairs with thames_core_attach(). */
+	if (!smp_load_acquire(&tdev->has_caps)) {
+		ret = -ENODEV;
+		goto err_exit;
+	}
+
+	thames_priv = kzalloc_obj(*thames_priv, GFP_KERNEL);
+	if (!thames_priv) {
+		ret = -ENOMEM;
+		goto err_exit;
+	}
+
+	thames_priv->tdev = tdev;
+	kref_init(&thames_priv->refcount);
+
+	file->driver_priv = thames_priv;
+
+	drm_dev_exit(idx);
+	return 0;
+
+err_exit:
+	drm_dev_exit(idx);
+	return ret;
+}
+
+static void thames_file_priv_release(struct kref *kref)
+{
+	struct thames_file_priv *priv = container_of(kref, struct thames_file_priv, refcount);
+
+	kfree(priv);
+}
+
+void thames_file_priv_put(struct thames_file_priv *priv)
+{
+	kref_put(&priv->refcount, thames_file_priv_release);
+}
+
+/*
+ * Each submitted Job holds a reference on the Context until the Job is cleaned
+ * up, so the Context outlives the file while any of its Jobs may still run.
+ */
+static void thames_postclose(struct drm_device *dev, struct drm_file *file)
+{
+	struct thames_file_priv *thames_priv = file->driver_priv;
+
+	thames_file_priv_put(thames_priv);
+}
+
+#define THAMES_DRIVER_MAJOR 1
+#define THAMES_DRIVER_MINOR 0
+
+static int thames_query_copy_out(struct drm_thames_dev_query *args, const void *data,
+				 size_t size)
+{
+	u32 copied = min_t(size_t, args->size, size);
+
+	if (copy_to_user(u64_to_user_ptr(args->pointer), data, copied))
+		return -EFAULT;
+
+	args->size = copied;
+
+	return 0;
+}
+
+static int thames_query_caps(struct drm_device *dev, struct drm_thames_dev_query *args)
+{
+	struct thames_device *tdev = to_thames_device(dev);
+	const struct thames_caps *reported = &tdev->caps;
+	struct drm_thames_caps caps = {
+		.hardware_id = reported->hardware_id,
+		.user_region.dsp_va = THAMES_USER_REGION_BASE,
+		.user_region.size = THAMES_USER_REGION_SIZE,
+	};
+
+	return thames_query_copy_out(args, &caps, sizeof(caps));
+}
+
+static int thames_ioctl_dev_query(struct drm_device *dev, void *data, struct drm_file *file)
+{
+	struct drm_thames_dev_query *args = data;
+
+	switch (args->type) {
+	case DRM_THAMES_DEV_QUERY_CAPS:
+		if (!args->pointer) {
+			args->size = sizeof(struct drm_thames_caps);
+			return 0;
+		}
+		return thames_query_caps(dev, args);
+	default:
+		return -EINVAL;
+	}
+}
+
+/*
+ * BO_PREP is not entered: it may wait as long as the client asks and touches
+ * only the CPU caches.
+ */
+#define THAMES_IOCTL_ENTERED(func)						\
+static int thames_ioctl_##func##_entered(struct drm_device *dev, void *data,	\
+					 struct drm_file *file)			\
+{										\
+	int ret, idx;								\
+										\
+	if (!drm_dev_enter(dev, &idx))						\
+		return -ENODEV;							\
+										\
+	ret = thames_ioctl_##func(dev, data, file);				\
+	drm_dev_exit(idx);							\
+										\
+	return ret;								\
+}
+
+THAMES_IOCTL_ENTERED(dev_query)
+
+static const struct drm_ioctl_desc thames_drm_driver_ioctls[] = {
+#define THAMES_IOCTL(n, func) DRM_IOCTL_DEF_DRV(THAMES_##n, thames_ioctl_##func, 0)
+	THAMES_IOCTL(DEV_QUERY, dev_query_entered),
+};
+
+DEFINE_DRM_ACCEL_FOPS(thames_accel_driver_fops);
+
+static const struct drm_driver thames_drm_driver = {
+	.driver_features = DRIVER_COMPUTE_ACCEL | DRIVER_GEM | DRIVER_SYNCOBJ |
+			   DRIVER_SYNCOBJ_TIMELINE,
+	.open = thames_open,
+	.postclose = thames_postclose,
+	.ioctls = thames_drm_driver_ioctls,
+	.num_ioctls = ARRAY_SIZE(thames_drm_driver_ioctls),
+	.fops = &thames_accel_driver_fops,
+	.name = "thames",
+	.desc = "thames DRM",
+	.major = THAMES_DRIVER_MAJOR,
+	.minor = THAMES_DRIVER_MINOR,
+};
+
+static struct thames_device *thames_device_init(struct platform_device *pdev,
+						const struct drm_driver *thames_drm_driver)
+{
+	struct device *dev = &pdev->dev;
+	struct thames_device *tdev;
+	int err;
+
+	tdev = devm_drm_dev_alloc(dev, thames_drm_driver, struct thames_device, ddev);
+	if (IS_ERR(tdev))
+		return tdev;
+
+	dev_set_drvdata(dev, tdev);
+
+	dma_set_max_seg_size(dev, UINT_MAX);
+
+	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(40));
+	if (err)
+		return ERR_PTR(err);
+
+	err = drmm_mutex_init(&tdev->ddev, &tdev->attach_lock);
+	if (err)
+		return ERR_PTR(err);
+
+
+	return tdev;
+}
+
+static void thames_device_fini(struct thames_device *tdev)
+{
+	WARN_ON(tdev->num_cores > 0);
+}
+
+static int thames_platform_probe(struct platform_device *pdev)
+{
+	struct device_node *np;
+	unsigned int core = 0;
+	int err;
+
+	tdev = thames_device_init(pdev, &thames_drm_driver);
+	if (IS_ERR(tdev)) {
+		err = PTR_ERR(tdev);
+		tdev = NULL;
+		return err;
+	}
+
+	for_each_matching_node(np, thames_dsp_of_match) {
+		if (!of_device_is_available(np))
+			continue;
+
+		if (core >= THAMES_MAX_CORES) {
+			of_node_put(np);
+			break;
+		}
+
+		tdev->cores[core].tdev = tdev;
+		tdev->cores[core].index = core;
+		tdev->cores[core].of_node = of_node_get(np);
+
+		err = thames_core_init(&tdev->cores[core]);
+		if (err == -EPROBE_DEFER) {
+			of_node_put(np);
+			of_node_put(np);
+			goto err_fini_cores;
+		}
+		if (err) {
+			dev_warn(&pdev->dev, "Leaving out the core at %pOF: %d\n", np, err);
+			of_node_put(np);
+			memset(&tdev->cores[core], 0, sizeof(tdev->cores[core]));
+			continue;
+		}
+
+		tdev->num_cores++;
+		thames_core_add_subdev(&tdev->cores[core]);
+		core++;
+	}
+
+	if (!tdev->num_cores) {
+		dev_err(&pdev->dev, "No DSP core set up\n");
+		err = -ENODEV;
+		goto err_fini_dev;
+	}
+
+	err = drm_dev_register(&tdev->ddev, 0);
+	if (err)
+		goto err_fini_cores;
+
+	return 0;
+
+err_fini_cores:
+	while (core--)
+		thames_core_fini(&tdev->cores[core]);
+	tdev->num_cores = 0;
+err_fini_dev:
+	thames_device_fini(tdev);
+	tdev = NULL;
+	return err;
+}
+
+static void thames_platform_remove(struct platform_device *pdev)
+{
+	unsigned int core;
+
+	if (!tdev)
+		return;
+
+	drm_dev_unplug(&tdev->ddev);
+
+	for (core = 0; core < tdev->num_cores; core++)
+		thames_core_fini(&tdev->cores[core]);
+	tdev->num_cores = 0;
+
+	thames_device_fini(tdev);
+	tdev = NULL;
+}
+
+static int thames_pm_suspend(struct device *dev)
+{
+	struct thames_device *tdev = dev_get_drvdata(dev);
+	unsigned int core;
+	int err;
+
+	for (core = 0; core < tdev->num_cores; core++) {
+		err = thames_core_suspend(&tdev->cores[core]);
+		if (err)
+			goto err_resume;
+	}
+
+	return 0;
+
+err_resume:
+	while (core--)
+		thames_core_resume(&tdev->cores[core]);
+	return err;
+}
+
+static int thames_pm_resume(struct device *dev)
+{
+	struct thames_device *tdev = dev_get_drvdata(dev);
+	unsigned int core;
+	int err, ret = 0;
+
+	for (core = 0; core < tdev->num_cores; core++) {
+		err = thames_core_resume(&tdev->cores[core]);
+		if (err && !ret)
+			ret = err;
+	}
+
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(thames_pm_ops, thames_pm_suspend, thames_pm_resume);
+
+static struct platform_driver thames_platform_driver = {
+	.probe = thames_platform_probe,
+	.remove = thames_platform_remove,
+	.driver = {
+		.name = "thames",
+		.pm = pm_sleep_ptr(&thames_pm_ops),
+	},
+};
+
+static struct device_node *thames_first_available_node(void)
+{
+	struct device_node *np;
+
+	for_each_matching_node(np, thames_dsp_of_match) {
+		if (of_device_is_available(np))
+			return np;
+	}
+
+	return NULL;
+}
+
+static int __init thames_register(void)
+{
+	struct device_node *np;
+	int ret;
+
+	ret = platform_driver_register(&thames_platform_driver);
+	if (ret)
+		return ret;
+
+	np = thames_first_available_node();
+	if (np) {
+		of_node_put(np);
+
+		drm_dev = platform_device_register_simple("thames", -1, NULL, 0);
+		if (IS_ERR(drm_dev)) {
+			platform_driver_unregister(&thames_platform_driver);
+			return PTR_ERR(drm_dev);
+		}
+	}
+
+	return 0;
+}
+
+static void __exit thames_unregister(void)
+{
+	platform_driver_unregister(&thames_platform_driver);
+
+	platform_device_unregister(drm_dev);
+}
+
+module_init(thames_register);
+module_exit(thames_unregister);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("DRM driver for Texas Instruments' C7x accelerator cores");
+MODULE_AUTHOR("Tomeu Vizoso");
