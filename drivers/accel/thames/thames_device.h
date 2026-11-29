@@ -36,7 +36,14 @@ struct thames_caps {
 struct thames_device {
 	struct drm_device ddev;
 
+	/*
+	 * Serialises the cores' sched.ready against drm_sched_job_arm(), which
+	 * picks a core by sched.ready, and keeps each arm with its push.
+	 */
+	struct mutex sched_lock;
+
 	struct thames_core cores[THAMES_MAX_CORES];
+	struct drm_gpu_scheduler *sched_list[THAMES_MAX_CORES];
 	unsigned int num_cores;
 
 	/*
@@ -83,6 +90,9 @@ struct thames_device {
 	 */
 	struct mutex bindings_lock;
 
+	/* Whoever takes a file off the list closes its Jobs. */
+	struct mutex files_lock;
+	struct list_head files;
 };
 
 #define to_thames_device(drm_dev) \

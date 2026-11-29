@@ -11,6 +11,7 @@ config DRM_ACCEL_THAMES
 	depends on TI_K3_DSP_REMOTEPROC
 	depends on REMOTEPROC
 	depends on MAILBOX
+	select DRM_SCHED
 	select DRM_GEM_DMA_HELPER
 	select DRM_GEM_SHMEM_HELPER
 	select IOMMU_IO_PGTABLE_LPAE

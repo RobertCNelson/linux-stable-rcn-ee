@@ -23,6 +23,7 @@
 #include "thames_core.h"
 #include "thames_drv.h"
 #include "thames_gem.h"
+#include "thames_job.h"
 #include "thames_transfers.h"
 
 static struct platform_device *drm_dev;
@@ -60,14 +61,23 @@ static int thames_open(struct drm_device *dev, struct drm_file *file)
 
 	file->driver_priv = thames_priv;
 
+	ret = thames_job_open(thames_priv);
+	if (ret)
+		goto err_free;
+
 	ret = thames_context_create(thames_priv);
 	if (ret)
 		goto err_close_job;
+
+	scoped_guard(mutex, &tdev->files_lock)
+		list_add_tail(&thames_priv->file_node, &tdev->files);
 
 	drm_dev_exit(idx);
 	return 0;
 
 err_close_job:
+	thames_job_close(thames_priv);
+err_free:
 	kfree(thames_priv);
 err_exit:
 	drm_dev_exit(idx);
@@ -96,6 +106,14 @@ void thames_file_priv_put(struct thames_file_priv *priv)
 static void thames_postclose(struct drm_device *dev, struct drm_file *file)
 {
 	struct thames_file_priv *thames_priv = file->driver_priv;
+	struct thames_device *tdev = thames_priv->tdev;
+
+	scoped_guard(mutex, &tdev->files_lock) {
+		if (!list_empty(&thames_priv->file_node)) {
+			list_del_init(&thames_priv->file_node);
+			thames_job_close(thames_priv);
+		}
+	}
 
 	dev_dbg(dev->dev, "Context %u: file closed, %u references left\n",
 		thames_priv->context_id, kref_read(&thames_priv->refcount) - 1);
@@ -209,6 +227,9 @@ static int thames_ioctl_##func##_entered(struct drm_device *dev, void *data,	\
 THAMES_IOCTL_ENTERED(bo_create)
 THAMES_IOCTL_ENTERED(bo_mmap_offset)
 THAMES_IOCTL_ENTERED(dev_query)
+THAMES_IOCTL_ENTERED(job_create)
+THAMES_IOCTL_ENTERED(job_submit)
+THAMES_IOCTL_ENTERED(job_destroy)
 THAMES_IOCTL_ENTERED(bo_bind)
 
 static const struct drm_ioctl_desc thames_drm_driver_ioctls[] = {
@@ -216,6 +237,9 @@ static const struct drm_ioctl_desc thames_drm_driver_ioctls[] = {
 	THAMES_IOCTL(BO_CREATE, bo_create_entered),
 	THAMES_IOCTL(BO_MMAP_OFFSET, bo_mmap_offset_entered),
 	THAMES_IOCTL(DEV_QUERY, dev_query_entered),
+	THAMES_IOCTL(JOB_CREATE, job_create_entered),
+	THAMES_IOCTL(JOB_SUBMIT, job_submit_entered),
+	THAMES_IOCTL(JOB_DESTROY, job_destroy_entered),
 	THAMES_IOCTL(BO_BIND, bo_bind_entered),
 };
 
@@ -274,6 +298,10 @@ static struct thames_device *thames_device_init(struct platform_device *pdev,
 	if (err)
 		return ERR_PTR(err);
 
+	err = drmm_mutex_init(&tdev->ddev, &tdev->sched_lock);
+	if (err)
+		return ERR_PTR(err);
+
 	err = drmm_mutex_init(&tdev->ddev, &tdev->attach_lock);
 	if (err)
 		return ERR_PTR(err);
@@ -294,8 +322,13 @@ static struct thames_device *thames_device_init(struct platform_device *pdev,
 	if (err)
 		return ERR_PTR(err);
 
+	err = drmm_mutex_init(&tdev->ddev, &tdev->files_lock);
+	if (err)
+		return ERR_PTR(err);
+
 	INIT_LIST_HEAD(&tdev->transfer_tables);
 	INIT_LIST_HEAD(&tdev->contexts);
+	INIT_LIST_HEAD(&tdev->files);
 
 	tdev->asid_next = 1;
 	/*
@@ -355,6 +388,7 @@ static int thames_platform_probe(struct platform_device *pdev)
 			continue;
 		}
 
+		tdev->sched_list[core] = &tdev->cores[core].sched;
 		tdev->num_cores++;
 		pool_size = max(pool_size, tdev->cores[core].ipc_size - pool_offset);
 		thames_core_add_subdev(&tdev->cores[core]);
@@ -404,6 +438,15 @@ static void thames_platform_remove(struct platform_device *pdev)
 		return;
 
 	drm_dev_unplug(&tdev->ddev);
+
+	scoped_guard(mutex, &tdev->files_lock) {
+		struct thames_file_priv *priv, *tmp;
+
+		list_for_each_entry_safe(priv, tmp, &tdev->files, file_node) {
+			list_del_init(&priv->file_node);
+			thames_job_close(priv);
+		}
+	}
 
 	for (core = 0; core < tdev->num_cores; core++)
 		thames_core_fini(&tdev->cores[core]);
