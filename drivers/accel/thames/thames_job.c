@@ -432,7 +432,7 @@ static struct dma_fence *thames_job_run(struct drm_sched_job *sched_job)
 	job->seqno = ++core->emit_seqno;
 	if (!dma_fence_was_initialized(job->done_fence))
 		dma_fence_init(job->done_fence, &thames_fence_ops, &core->fence_lock,
-			       core->fence_context, job->seqno, 0);
+			       core->fence_context, job->seqno);
 
 	ret = thames_job_hw_submit(core, job);
 	if (ret) {
