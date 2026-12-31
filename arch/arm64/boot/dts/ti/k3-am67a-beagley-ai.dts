@@ -10,7 +10,11 @@
 
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/net/ti-dp83867.h>
+#include <dt-bindings/phy/phy.h>
 #include "k3-j722s.dtsi"
+#include "k3-serdes.h"
+#include <dt-bindings/gpio/gpio.h>
+#include "k3-am67a-beagley-ai-pinmux.dtsi"
 
 / {
 	compatible = "beagle,am67a-beagley-ai", "ti,j722s";
@@ -19,8 +23,12 @@
 	aliases {
 		serial0 = &wkup_uart0;
 		serial2 = &main_uart0;
+		serial3 = &main_uart1;
+		serial6 = &main_uart6;
 		mmc1 = &sdhci1;
 		rtc0 = &rtc;
+		rtc1 = &wkup_rtc0;
+		i2c1 = &mcu_i2c0;
 	};
 
 	chosen {
@@ -129,6 +137,20 @@
 		regulator-boot-on;
 	};
 
+	pcie_pwr_en: regulator-8 {
+		compatible = "regulator-fixed";
+		regulator-name = "pcie_pwr_en";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		enable-active-high;
+		regulator-always-on;
+		regulator-boot-on;
+		vin-supply = <&vdd_3v3>;
+		gpios = <&mcu_gpio0 8 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&mcu_pcie_pwr_default>;
+	};
+
 	leds {
 		compatible = "gpio-leds";
 		pinctrl-names = "default";
@@ -164,6 +186,7 @@
 		compatible = "hdmi-connector";
 		label = "hdmi";
 		type = "d";
+
 		port {
 			hdmi_connector_in: endpoint {
 				remote-endpoint = <&it66122_out>;
@@ -213,6 +236,14 @@
 		bootph-all;
 	};
 
+	main_uart1_pins_default: main-uart1-default-pins {
+		pinctrl-single,pins = <
+			J722S_IOPAD(0x01ac, PIN_INPUT, 2) /* (C27) MCASP0_AFSR.UART1_RXD */
+			J722S_IOPAD(0x01b0, PIN_OUTPUT, 2) /* (F24) MCASP0_ACLKR.UART1_TXD */
+		>;
+		bootph-all;
+	};
+
 	vdd_sd_dv_pins_default: vdd-sd-dv-default-pins {
 		pinctrl-single,pins = <
 			J722S_IOPAD(0x0244, PIN_OUTPUT, 7) /* (A24) MMC1_SDWP.GPIO1_49 */
@@ -237,6 +268,13 @@
 		pinctrl-single,pins = <
 			J722S_IOPAD(0x01e8, PIN_INPUT_PULLUP, 0) /* (C24) I2C1_SCL */
 			J722S_IOPAD(0x01ec, PIN_INPUT_PULLUP, 0) /* (A22) I2C1_SDA */
+		>;
+		bootph-all;
+	};
+
+	main_gpio0_ioexp_intr_pins_default: main-gpio0-ioexp-intr-default-pins {
+		pinctrl-single,pins = <
+			J722S_IOPAD(0x0110, PIN_INPUT, 7) /* (G27) MMC2_DAT1.GPIO0_67 */
 		>;
 	};
 
@@ -268,6 +306,18 @@
 			J722S_IOPAD(0x0140, PIN_OUTPUT, 0) /* (AF24) RGMII1_TD3 */
 			J722S_IOPAD(0x0130, PIN_OUTPUT, 0) /* (AG26) RGMII1_TXC */
 			J722S_IOPAD(0x012c, PIN_OUTPUT, 0) /* (AF25) RGMII1_TX_CTL */
+		>;
+	};
+
+	main_usb1_pins_default: main-usb1-default-pins {
+		pinctrl-single,pins = <
+			J722S_IOPAD(0x0258, PIN_INPUT, 0) /* (B27) USB1_DRVVBUS */
+		>;
+	};
+
+	usb_hub: usb-hub-default-pins {
+		pinctrl-single,pins = <
+			J722S_IOPAD(0x0084, PIN_OUTPUT, 7) /* (N21) GPMC0_ADVn_ALE.GPIO0_32 */
 		>;
 	};
 
@@ -330,17 +380,28 @@
 			J722S_IOPAD(0x008c, PIN_OUTPUT, 2) /* (N23) GPMC0_WEn.MCASP1_AXR0 */
 		>;
 	};
+
+	main_uart6_pins_default: main-uart6-default-pins {
+		pinctrl-single,pins = <
+			J722S_IOPAD(0x0028, PIN_INPUT, 3)	/* (M27) OSPI0_D7.UART6_CTSn */
+			J722S_IOPAD(0x0024, PIN_OUTPUT, 3)	/* (N27) OSPI0_D6.UART6_RTSn */
+			J722S_IOPAD(0x001c, PIN_INPUT, 3)	/* (L21) OSPI0_D4.UART6_RXD */
+			J722S_IOPAD(0x0020, PIN_OUTPUT, 3)	/* (M26) OSPI0_D5.UART6_TXD */
+		>;
+	};
 };
 
 &cpsw3g {
 	pinctrl-names = "default";
 	pinctrl-0 = <&rgmii1_pins_default>;
+
 	status = "okay";
 };
 
 &cpsw3g_mdio {
 	pinctrl-names = "default";
 	pinctrl-0 = <&mdio_pins_default>;
+
 	status = "okay";
 
 	cpsw3g_phy0: ethernet-phy@0 {
@@ -354,10 +415,12 @@
 &cpsw_port1 {
 	phy-mode = "rgmii-id";
 	phy-handle = <&cpsw3g_phy0>;
+
 	status = "okay";
 };
 
 &main_gpio0 {
+	status = "okay";
 	gpio-line-names = "", "", "", "", "", /* 0-4 */
 			  "", "", "", "", "", /* 5-9 */
 			  "", "", "", "", "", /* 10-14 */
@@ -371,6 +434,7 @@
 
 &main_gpio1 {
 	bootph-all;
+
 	status = "okay";
 	gpio-line-names = "", "", "", "", "", /* 0-4 */
 			  "", "", "GPIO16", "GPIO17", "GPIO21", /* 5-9 */
@@ -379,6 +443,7 @@
 };
 
 &mcu_gpio0 {
+	status = "okay";
 	gpio-line-names = "GPIO8", "", "GPIO11", "GPIO10", "GPIO9", /* 0-4 */
 			  "", "", "GPIO23", "", "GPIO7", /* 5-9 */
 			  "GPIO24", "", "", "HDMI_RSTn", "HDMI_INTn", /* 10-14 */
@@ -389,10 +454,21 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&main_uart0_pins_default>;
 	bootph-all;
+
+	status = "okay";
+};
+
+&main_uart1 {
+	//pinctrl-names = "default";
+	//pinctrl-0 = <&main_uart1_pins_default>;
+	bootph-all;
+
 	status = "okay";
 };
 
 &mcu_pmx0 {
+	bootph-all;
+
 	wkup_uart0_pins_default: wkup-uart0-default-pins {
 		pinctrl-single,pins = <
 			J722S_MCU_IOPAD(0x02c, PIN_INPUT, 0)	/* (C7) WKUP_UART0_CTSn */
@@ -417,6 +493,27 @@
 			J722S_MCU_IOPAD(0x0034, PIN_OUTPUT_PULLUP, 7) /* (B2) MCU_MCAN0_TX.MCU_GPIO0_13 HDMI_RSTn */
 		>;
 	};
+
+	mcu_pcie_reset_default: mcu-pcie-reset-default-pins {
+		pinctrl-single,pins = <
+			J722S_MCU_IOPAD(0x0018, PIN_OUTPUT, 7) /* (B4) MCU_UART0_TXD.MCU_GPIO0_6 */
+			J722S_MCU_IOPAD(0x0014, PIN_INPUT, 7) /* (B8) MCU_UART0_RXD.MCU_GPIO0_5 */ /* PCIE_DET_WAKE */
+		>;
+	};
+
+	mcu_pcie_pwr_default: mcu-pcie-pwr-default-pins {
+		pinctrl-single,pins = <
+			J722S_MCU_IOPAD(0x0020, PIN_OUTPUT, 7) /* (C5) MCU_UART0_RTSn.MCU_GPIO0_8 */ /* PCIE_PWR_EN */
+		>;
+	};
+
+	mcu_i2c0_pins_default: mcu-i2c0-default-pins {
+		pinctrl-single,pins = <
+			J722S_MCU_IOPAD(0x0044, PIN_INPUT_PULLUP, 0) /* (B13) MCU_I2C0_SCL */
+			J722S_MCU_IOPAD(0x0048, PIN_INPUT_PULLUP, 0) /* (E11) MCU_I2C0_SDA */
+		>;
+		bootph-all;
+	};
 };
 
 &wkup_uart0 {
@@ -424,7 +521,17 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&wkup_uart0_pins_default>;
 	bootph-all;
+
 	status = "reserved";
+};
+
+&mcu_i2c0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&mcu_i2c0_pins_default>;
+	clock-frequency = <100000>;
+	bootph-all;
+
+	status = "okay";
 };
 
 &wkup_i2c0 {
@@ -432,6 +539,7 @@
 	pinctrl-0 = <&wkup_i2c0_pins_default>;
 	clock-frequency = <100000>;
 	bootph-all;
+
 	status = "okay";
 
 	tps65219: pmic@30 {
@@ -523,6 +631,7 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&main_i2c1_pins_default>;
 	clock-frequency = <400000>;
+	bootph-all;
 
 	it66122: bridge-hdmi@4c {
 		compatible = "ite,it66122";
@@ -566,6 +675,14 @@
 	};
 };
 
+&main_gpio0 {
+	status = "okay";
+};
+
+&mcu_gpio0 {
+	status = "okay";
+};
+
 &sdhci1 {
 	/* SD/MMC */
 	vmmc-supply = <&vdd_mmc1>;
@@ -577,6 +694,7 @@
 	cd-debounce-delay-ms = <100>;
 	bootph-all;
 	ti,fails-without-test-cd;
+
 	status = "okay";
 };
 
@@ -645,6 +763,112 @@
 	>;
 	tx-num-evt = <32>;
 	rx-num-evt = <32>;
+};
+
+&serdes_ln_ctrl {
+	idle-states = <J722S_SERDES0_LANE0_USB>,
+		      <J722S_SERDES1_LANE0_PCIE0_LANE0>;
+};
+
+&serdes_wiz0 {
+	status = "okay";
+};
+
+&serdes0 {
+	serdes0_usb_link: phy@0 {
+		reg = <0>;
+		cdns,num-lanes = <1>;
+		#phy-cells = <0>;
+		cdns,phy-type = <PHY_TYPE_USB3>;
+		resets = <&serdes_wiz0 1>;
+	};
+};
+
+&serdes_wiz1 {
+	status = "okay";
+};
+
+&serdes1 {
+	serdes1_pcie_link: phy@0 {
+		reg = <0>;
+		cdns,num-lanes = <1>;
+		#phy-cells = <0>;
+		cdns,phy-type = <PHY_TYPE_PCIE>;
+		resets = <&serdes_wiz1 1>;
+	};
+};
+
+&pcie0_rc {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&mcu_pcie_reset_default>;
+	phys = <&serdes1_pcie_link>;
+	phy-names = "pcie-phy";
+	num-lanes = <1>;
+
+	/*
+	 * J722S has the ability to run at max-link-speed of 3 but we limit it to Gen 2.
+	 * https://pip.raspberrypi.com/categories/892-raspberry-pi-5 : pcie-connector-standard
+	 * Signals can be run at Gen 3 speeds, but this is not officially supported.
+	 */
+	max-link-speed = <2>;
+
+	reset-gpios = <&mcu_gpio0 6 GPIO_ACTIVE_HIGH>;
+};
+
+&usbss0 {
+	ti,vbus-divider;
+
+	status = "okay";
+};
+
+&usb0 {
+	dr_mode = "otg";
+	usb-role-switch;
+};
+
+&usb0_phy_ctrl {
+	bootph-all;
+};
+
+&usbss1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&main_usb1_pins_default>;
+	ti,vbus-divider;
+
+	status = "okay";
+};
+
+&usb1 {
+	dr_mode = "host";
+	maximum-speed = "super-speed";
+	phys = <&serdes0_usb_link>;
+	phy-names = "cdns3,usb3-phy";
+
+	#address-cells = <1>;
+	#size-cells = <0>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&usb_hub>;
+
+	status = "okay";
+
+	/* 2.0 hub on port 1 */
+	hub_2_0: hub@1 {
+		compatible = "usb451,8142";
+		reg = <1>;
+		peer-hub = <&hub_3_0>;
+		reset-gpios = <&main_gpio0 32 GPIO_ACTIVE_LOW>;
+		vdd-supply = <&vdd_3v3>;
+	};
+
+	/* 3.0 hub on port 2 */
+	hub_3_0: hub@2 {
+		compatible = "usb451,8140";
+		reg = <2>;
+		peer-hub = <&hub_2_0>;
+		reset-gpios = <&main_gpio0 32 GPIO_ACTIVE_LOW>;
+		vdd-supply = <&vdd_3v3>;
+	};
 };
 
 #include "k3-j722s-ti-ipc-firmware.dtsi"
